@@ -194,9 +194,9 @@ Ayuz integrates with several external tools and system services. Install only th
 
 | Dependency                                                 | Purpose                                                          | Package (Fedora)              |
 | ---------------------------------------------------------- | ---------------------------------------------------------------- | ----------------------------- |
-| [`asusctl`](https://gitlab.com/asus-linux/asusctl)         | Battery care, fan profiles, FN key mode                          | `asusctl` (copr)              |
+| [`asusctl`](https://gitlab.com/asus-linux/asusctl)         | Battery care, fan profiles, FN key mode                          | `asusctl` (Terra)             |
 | `asusd`                                                    | System daemon required by asusctl                                | bundled with `asusctl`        |
-| [`supergfxctl`](https://gitlab.com/asus-linux/supergfxctl) | GPU mode switching (Hybrid, Integrated, Nvidia, VFIO, eGPU, MUX) | `supergfxctl` (copr)          |
+| [`supergfxctl`](https://gitlab.com/asus-linux/supergfxctl) | GPU mode switching (Hybrid, Integrated, Nvidia, VFIO, eGPU, MUX) | `supergfxctl` (see below)     |
 | [`easyeffects`](https://github.com/wwmm/easyeffects)       | Audio sound profiles                                             | `easyeffects`                 |
 | `kscreen-doctor`                                           | OLED flicker-free dimming                                        | `kscreen`                     |
 | `iio-sensor-proxy`                                         | Ambient light sensor for auto backlight                          | `iio-sensor-proxy`            |
@@ -245,12 +245,17 @@ On all other models the AniMatrix section is shown as grayed out.
 A community member has packaged Ayuz for Fedora via Copr, providing automatic rebuilds and updates. <br>
 **Note:** This repository is maintained by the community [SkyR0ver](https://github.com/SkyR0ver/ayuz-rpm), not officially by the upstream project. Currently supported on Fedora 43+.
 
+`asusctl` is provided by the [Terra](https://terra.fyralabs.com) repository, as recommended by the [official asusctl Fedora guide](https://opengamingcollective.github.io/asusctl/distributions/fedora.html):
+
 ```bash
-sudo dnf copr enable lukenukem/asus-linux
+sudo dnf install --nogpgcheck --repofrompath 'terra,https://repos.fyralabs.com/terra$releasever' terra-release terra-gpg-keys
 sudo dnf copr enable skyr0ver/asus-hub
 sudo dnf install ayuz
-sudo systemctl enable --now supergfxd.service
 ```
+
+> **Migrating from the old `lukenukem/asus-linux` Copr:** that repository is deprecated and currently broken due to expired signing keys. Remove it with `sudo dnf copr remove lukenukem/asus-linux`, add Terra as shown above, then reinstall your ASUS Linux tools.
+>
+> **`supergfxctl`** (GPU mode switching) is not available in Terra. It is optional: if it is not installed, Ayuz simply disables the GPU mode section.
 
 <br>
 
@@ -332,15 +337,18 @@ sudo pacman -S gtk4 libadwaita gtk4-layer-shell
 ### 2. Install external tools
 
 Most tools are already included with a standard Fedora KDE installation (`kscreen-doctor`, `kwriteconfig6`, `wpctl`). The following need to be installed manually: <br>
-**asusctl** (via COPR - see [asus-linux.org](https://asus-linux.org) for full documentation):
+**asusctl** (via Terra - see the [official asusctl Fedora guide](https://opengamingcollective.github.io/asusctl/distributions/fedora.html) for full documentation):
 
 ```bash
-sudo dnf copr enable lukenukem/asus-linux
-sudo dnf update
-sudo dnf install asusctl supergfxctl
-sudo dnf update --refresh
-sudo systemctl enable supergfxd.service
+sudo dnf install --nogpgcheck --repofrompath 'terra,https://repos.fyralabs.com/terra$releasever' terra-release terra-gpg-keys
+sudo dnf install asusctl
 ```
+
+`asusd.service` is started automatically via a udev rule and does not need to be enabled manually.
+
+> **Note:** If `power-profiles-daemon` or `tuned` is running alongside `asusd`, they may conflict over the platform profile. See the [official guide](https://opengamingcollective.github.io/asusctl/distributions/fedora.html) for how to resolve this.
+
+**supergfxctl** (optional, GPU mode switching) is currently not packaged in Terra. If you need it, build it from [source](https://gitlab.com/asus-linux/supergfxctl) and enable the daemon with `sudo systemctl enable --now supergfxd.service`.
 
 ### 3. Reboot after installation
 
