@@ -26,8 +26,10 @@ use crate::services::dbus::GfxMode;
 
 /// State for the GPU mode settings component.
 pub struct GpuModel {
-    /// Whether the `supergfxctl` daemon is reachable; disables controls when `false`.
-    supergfxctl_available: bool,
+    /// Whether asusd exposes GPU switching attributes; disables controls when `false`.
+    gpu_switching_available: bool,
+    /// Whether the deprecated `supergfxd` daemon is still running.
+    supergfxd_running: bool,
     /// The currently active GPU mode, used to suppress no-op callback invocations.
     current_mode: GfxMode,
     /// Combined, deduplicated list of modes to display: active mode prepended to supported modes.
@@ -48,11 +50,13 @@ pub enum GpuMsg {
 /// Async command results for the GPU mode component.
 #[derive(Debug)]
 pub enum GpuCommandOutput {
-    /// Result of the initial `supergfxctl` availability check.
-    SupergfxctlChecked(bool),
+    /// Result of the initial GPU switching availability check.
+    AvailabilityChecked(bool),
+    /// Result of the check for a still-running `supergfxd` daemon.
+    SupergfxdDetected(bool),
     /// Current mode and the list of modes available for switching, read at startup.
     InitModeAndSupported(GfxMode, Vec<GfxMode>),
-    /// Confirmation that `SetMode` succeeded; carries the daemon-confirmed new mode.
+    /// Confirmation that the mode switch was accepted; carries the requested mode.
     ModeSet(GfxMode),
     /// An error message to forward as a toast notification.
     Error(String),
@@ -73,8 +77,18 @@ impl Component for GpuModel {
             #[template]
             add = &crate::components::widgets::DaemonWarningLabel {
                 #[watch]
-                set_visible: !model.supergfxctl_available,
-                set_label: &t!("supergfxctl_missing_warning"),
+                set_visible: !model.gpu_switching_available,
+                set_label: &t!("gpu_switching_unavailable_warning"),
+            },
+
+            #[template]
+            add = &crate::components::widgets::DaemonWarningLabel {
+                remove_css_class: "error",
+                add_css_class: "warning",
+                set_selectable: true,
+                #[watch]
+                set_visible: model.supergfxd_running,
+                set_label: &t!("supergfxd_running_warning"),
             },
 
             add = &model.combo_row.clone() -> adw::ComboRow {
@@ -82,7 +96,7 @@ impl Component for GpuModel {
                 set_subtitle: &t!("gpu_mode_subtitle"),
 
                 #[watch]
-                set_sensitive: model.supergfxctl_available,
+                set_sensitive: model.gpu_switching_available,
             },
 
             add = &gtk::Label {
@@ -119,7 +133,8 @@ impl Component for GpuModel {
         combo_row.set_model(Some(&gtk::StringList::new(&[&t!(saved_mode.i18n_key())])));
 
         let model = GpuModel {
-            supergfxctl_available: false,
+            gpu_switching_available: false,
+            supergfxd_running: false,
             current_mode: saved_mode,
             display_modes: Vec::new(),
             combo_row,
@@ -128,12 +143,16 @@ impl Component for GpuModel {
         let widgets = view_output!();
 
         // Single command: check availability first, then read mode only if reachable.
-        // This prevents spurious error toasts when supergfxctl is not installed.
+        // This prevents spurious error toasts on laptops without a switchable dGPU.
         sender.command(|out, shutdown| {
             shutdown
                 .register(async move {
-                    let available = dbus::check_supergfxctl_available().await;
-                    out.emit(GpuCommandOutput::SupergfxctlChecked(available));
+                    out.emit(GpuCommandOutput::SupergfxdDetected(
+                        dbus::is_supergfxd_running().await,
+                    ));
+
+                    let available = dbus::check_gpu_switching_available().await;
+                    out.emit(GpuCommandOutput::AvailabilityChecked(available));
 
                     if !available {
                         return;
@@ -164,7 +183,7 @@ impl Component for GpuModel {
     fn update(&mut self, msg: GpuMsg, sender: ComponentSender<Self>, _root: &Self::Root) {
         match msg {
             GpuMsg::LoadProfile(mode_u32) => {
-                if !self.supergfxctl_available {
+                if !self.gpu_switching_available {
                     return;
                 }
                 let mode = GfxMode::from(mode_u32);
@@ -214,8 +233,11 @@ impl Component for GpuModel {
         _root: &Self::Root,
     ) {
         match msg {
-            GpuCommandOutput::SupergfxctlChecked(available) => {
-                self.supergfxctl_available = available;
+            GpuCommandOutput::AvailabilityChecked(available) => {
+                self.gpu_switching_available = available;
+            }
+            GpuCommandOutput::SupergfxdDetected(running) => {
+                self.supergfxd_running = running;
             }
             GpuCommandOutput::InitModeAndSupported(current, supported) => {
                 // Build display list: active mode first, then any additional supported modes.

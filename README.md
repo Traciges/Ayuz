@@ -173,7 +173,7 @@ If any of these are missing the NumberPad row in the Touchpad page is disabled a
 | Full Charge              | Charge to 100% with automatic revert to maintenance mode after 24 hours                                                                                       | `asusd`       |
 | Deep Sleep               | Switch between `s2idle` and `deep` suspend modes                                                                                                              | -             |
 | Fan Profiles             | Switch between Performance, Balanced, and Quiet fan curves                                                                                                    | `asusd`       |
-| GPU Mode                 | Switch between GPU modes: Hybrid, Integrated, Nvidia (No Modeset), VFIO, ASUS eGPU, and ASUS MUX Discrete. Switching GPU modes requires a full system reboot. | `supergfxctl` |
+| GPU Mode                 | Switch between Hybrid, Integrated and Ultimate (MUX, dGPU only) via the `dgpu_disable` / `gpu_mux_mode` firmware attributes. Only modes your laptop supports are shown. Requires a full system reboot. | `asusd`       |
 | GPU Memory Allocation    | Reserve system RAM for the integrated GPU (UMA Frame Buffer). Options: Auto, 1-8 GB. Requires a supported BIOS. Changes require a full system reboot.         | `asusd`       |
 
 ### General
@@ -194,9 +194,8 @@ Ayuz integrates with several external tools and system services. Install only th
 
 | Dependency                                                 | Purpose                                                          | Package (Fedora)              |
 | ---------------------------------------------------------- | ---------------------------------------------------------------- | ----------------------------- |
-| [`asusctl`](https://gitlab.com/asus-linux/asusctl)         | Battery care, fan profiles, FN key mode                          | `asusctl` (Terra)             |
+| [`asusctl`](https://gitlab.com/asus-linux/asusctl)         | Battery care, fan profiles, FN key mode, GPU mode switching      | `asusctl` (Terra)             |
 | `asusd`                                                    | System daemon required by asusctl                                | bundled with `asusctl`        |
-| [`supergfxctl`](https://gitlab.com/asus-linux/supergfxctl) | GPU mode switching (Hybrid, Integrated, Nvidia, VFIO, eGPU, MUX) | `supergfxctl` (see below)     |
 | [`easyeffects`](https://github.com/wwmm/easyeffects)       | Audio sound profiles                                             | `easyeffects`                 |
 | `kscreen-doctor`                                           | OLED flicker-free dimming                                        | `kscreen`                     |
 | `iio-sensor-proxy`                                         | Ambient light sensor for auto backlight                          | `iio-sensor-proxy`            |
@@ -254,8 +253,7 @@ sudo dnf install ayuz
 ```
 
 > **Migrating from the old `lukenukem/asus-linux` Copr:** that repository is deprecated and currently broken due to expired signing keys. Remove it with `sudo dnf copr remove lukenukem/asus-linux`, add Terra as shown above, then reinstall your ASUS Linux tools.
->
-> **`supergfxctl`** (GPU mode switching) is not available in Terra. It is optional: if it is not installed, Ayuz simply disables the GPU mode section.
+
 
 <br>
 
@@ -277,7 +275,7 @@ yay -S ayuz
 **NixOS (Flakes)** <br>
 Add `ayuz` to your `flake.nix` inputs: `ayuz.url = "github:Traciges/Ayuz";`.
 
-- **NixOS Module (Recommended):** Automatically configures required system services (`asusd`, `supergfxd`), udev rules, and polkit policies.
+- **NixOS Module (Recommended):** Automatically configures required system services (`asusd`), udev rules, and polkit policies.
   ```nix
   { inputs, ... }: {
     imports = [ inputs.ayuz.nixosModules.default ];
@@ -348,7 +346,7 @@ sudo dnf install asusctl
 
 > **Note:** If `power-profiles-daemon` or `tuned` is running alongside `asusd`, they may conflict over the platform profile. See the [official guide](https://opengamingcollective.github.io/asusctl/distributions/fedora.html) for how to resolve this.
 
-**supergfxctl** (optional, GPU mode switching) is currently not packaged in Terra. If you need it, build it from [source](https://gitlab.com/asus-linux/supergfxctl) and enable the daemon with `sudo systemctl enable --now supergfxd.service`.
+> **GPU mode switching** is handled directly by `asusd`; `supergfxctl` is deprecated and no longer needed. If you still have `supergfxd` running, disable it (`sudo systemctl disable --now supergfxd.service`) so it does not fight `asusd` over the GPU state.
 
 ### 3. Reboot after installation
 

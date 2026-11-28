@@ -142,7 +142,6 @@
             services.asusd.enable = lib.mkDefault true;
             # Force asusd to start on boot
             systemd.services.asusd.wantedBy = [ "multi-user.target" ];
-            services.supergfxd.enable = lib.mkDefault true;
             hardware.sensor.iio.enable = lib.mkDefault true;
             security.polkit.enable = lib.mkDefault true;
             services.playerctld.enable = lib.mkDefault true;

@@ -175,45 +175,43 @@ pub async fn set_fan_profile(profile: FanProfile) -> Result<FanProfile, String> 
     }
 }
 
-#[zbus::proxy(
-    interface = "org.supergfxctl.Daemon",
-    default_service = "org.supergfxctl.Daemon",
-    default_path = "/org/supergfxctl/Gfx"
-)]
-trait SuperGfx {
-    async fn mode(&self) -> zbus::Result<u32>;
-    async fn set_mode(&self, mode: u32) -> zbus::Result<u32>;
-    async fn supported(&self) -> zbus::Result<Vec<u32>>;
-}
+// ── GPU mode (dGPU / MUX via asusd armoury attributes) ───────────────────────
+//
+// `supergfxctl` is deprecated and archived upstream. GPU modes are now driven
+// through two firmware attributes that `asusd` exposes as `xyz.ljones.AsusArmoury`
+// objects (see the asusctl FAQ "GPU switching"):
+//
+// - `dgpu_disable`: `1` = dGPU disabled (Integrated / Eco), `0` = dGPU enabled.
+// - `gpu_mux_mode`: `0` = MUX routes the panel to the dGPU (Ultimate), `1` = Optimus.
+//
+// Laptops expose either both attributes, only `dgpu_disable`, or neither.
+// Changes take effect after a reboot.
 
-/// GPU graphics mode exposed by the `supergfxctl` daemon.
+const DGPU_DISABLE_PATH: &str = "/xyz/ljones/asus_armoury/dgpu_disable";
+const GPU_MUX_MODE_PATH: &str = "/xyz/ljones/asus_armoury/gpu_mux_mode";
+
+/// GPU graphics mode, derived from the `dgpu_disable` / `gpu_mux_mode` attributes.
 ///
-/// Maps directly to the integer values used in the D-Bus `Mode`/`SetMode` methods.
+/// The discriminants match the values the former `supergfxctl` backend stored in
+/// profile configs (`Hybrid = 0`, `Integrated = 1`, `AsusMuxDiscreet = 5`), so
+/// existing configs keep working. Legacy values without an equivalent
+/// (Nvidia no-modeset, VFIO, eGPU) fall back to [`GfxMode::Hybrid`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum GfxMode {
-    /// PRIME/Optimus hybrid rendering - iGPU renders, dGPU handles compute (value `0`).
+    /// dGPU enabled, panel driven by the iGPU (Optimus).
     Hybrid = 0,
-    /// Only the integrated GPU is active; dGPU is powered off (value `1`).
+    /// dGPU disabled, only the iGPU is used.
     Integrated = 1,
-    /// Nvidia driver loaded without kernel modesetting (value `2`).
-    NvidiaNoModeset = 2,
-    /// dGPU passed through to a virtual machine via VFIO (value `3`).
-    Vfio = 3,
-    /// Ayuz external GPU dock mode (value `4`).
-    AsusEgpu = 4,
-    /// Ayuz MUX switch set to discrete-only output (value `5`).
-    AsusMuxDiscreet = 5,
+    /// MUX switched to the dGPU; panel driven directly by the dGPU.
+    Ultimate = 5,
 }
 
 impl From<u32> for GfxMode {
     fn from(v: u32) -> Self {
         match v {
             1 => Self::Integrated,
-            2 => Self::NvidiaNoModeset,
-            3 => Self::Vfio,
-            4 => Self::AsusEgpu,
-            5 => Self::AsusMuxDiscreet,
+            5 => Self::Ultimate,
             _ => Self::Hybrid,
         }
     }
@@ -225,65 +223,185 @@ impl GfxMode {
         match self {
             Self::Hybrid => "gpu_mode_hybrid",
             Self::Integrated => "gpu_mode_integrated",
-            Self::NvidiaNoModeset => "gpu_mode_nvidia_no_modeset",
-            Self::Vfio => "gpu_mode_vfio",
-            Self::AsusEgpu => "gpu_mode_asus_egpu",
-            Self::AsusMuxDiscreet => "gpu_mode_asus_mux_discreet",
+            Self::Ultimate => "gpu_mode_ultimate",
         }
     }
 }
 
-proxy_singleton!(SUPERGFX_PROXY, supergfx_proxy, SuperGfxProxy);
+static DGPU_DISABLE_PROXY: tokio::sync::OnceCell<AsusArmouryProxy<'static>> =
+    tokio::sync::OnceCell::const_new();
+static GPU_MUX_MODE_PROXY: tokio::sync::OnceCell<AsusArmouryProxy<'static>> =
+    tokio::sync::OnceCell::const_new();
 
-/// Returns `true` if the `supergfxctl` D-Bus service is reachable.
-///
-/// Opens a fresh system bus connection each time to avoid caching a stale result.
-pub async fn check_supergfxctl_available() -> bool {
-    let conn = match zbus::Connection::system().await {
-        Ok(c) => c,
-        Err(_) => return false,
-    };
-    if let Ok(proxy) = SuperGfxProxy::new(&conn).await {
-        proxy.mode().await.is_ok()
-    } else {
-        false
+/// Returns a cached `AsusArmoury` proxy for the attribute object at `path`.
+async fn armoury_attr_proxy(
+    cell: &'static tokio::sync::OnceCell<AsusArmouryProxy<'static>>,
+    path: &'static str,
+) -> Result<&'static AsusArmouryProxy<'static>, String> {
+    cell.get_or_try_init(|| async {
+        let conn = system_bus_connection().await?;
+        AsusArmouryProxy::builder(&conn)
+            .path(path)
+            .map_err(|e| t!("error_dbus_proxy_create", error = e.to_string()).to_string())?
+            .build()
+            .await
+            .map_err(|e| t!("error_dbus_proxy_create", error = e.to_string()).to_string())
+    })
+    .await
+}
+
+async fn dgpu_disable_proxy() -> Result<&'static AsusArmouryProxy<'static>, String> {
+    armoury_attr_proxy(&DGPU_DISABLE_PROXY, DGPU_DISABLE_PATH).await
+}
+
+async fn gpu_mux_mode_proxy() -> Result<&'static AsusArmouryProxy<'static>, String> {
+    armoury_attr_proxy(&GPU_MUX_MODE_PROXY, GPU_MUX_MODE_PATH).await
+}
+
+/// Reads an attribute value, returning `None` if asusd is unreachable or the
+/// laptop does not expose this attribute.
+async fn read_gpu_attr(
+    proxy: Result<&'static AsusArmouryProxy<'static>, String>,
+) -> Option<i32> {
+    proxy.ok()?.current_value().await.ok()
+}
+
+/// Raw state of the GPU-related armoury attributes. `None` = not exposed.
+#[derive(Debug, Clone, Copy)]
+struct GpuAttrs {
+    dgpu_disable: Option<i32>,
+    gpu_mux_mode: Option<i32>,
+}
+
+async fn read_gpu_attrs() -> GpuAttrs {
+    GpuAttrs {
+        dgpu_disable: read_gpu_attr(dgpu_disable_proxy().await).await,
+        gpu_mux_mode: read_gpu_attr(gpu_mux_mode_proxy().await).await,
     }
 }
 
-/// Reads the active GPU mode from `supergfxctl`.
+impl GpuAttrs {
+    fn any_available(self) -> bool {
+        self.dgpu_disable.is_some() || self.gpu_mux_mode.is_some()
+    }
+
+    fn mode(self) -> GfxMode {
+        if self.dgpu_disable == Some(1) {
+            GfxMode::Integrated
+        } else if self.gpu_mux_mode == Some(0) {
+            GfxMode::Ultimate
+        } else {
+            GfxMode::Hybrid
+        }
+    }
+
+    fn supported_modes(self) -> Vec<GfxMode> {
+        let mut modes = vec![GfxMode::Hybrid];
+        if self.dgpu_disable.is_some() {
+            modes.push(GfxMode::Integrated);
+        }
+        if self.gpu_mux_mode.is_some() {
+            modes.push(GfxMode::Ultimate);
+        }
+        modes
+    }
+}
+
+/// Returns `true` if asusd exposes at least one GPU switching attribute
+/// (`dgpu_disable` or `gpu_mux_mode`).
+pub async fn check_gpu_switching_available() -> bool {
+    read_gpu_attrs().await.any_available()
+}
+
+/// Bus name of the deprecated `supergfxd` daemon.
+const SUPERGFXD_BUS_NAME: &str = "org.supergfxctl.Daemon";
+
+/// Returns `true` if the deprecated `supergfxd` daemon still owns its bus name.
+///
+/// It manages the same `dgpu_disable` / `gpu_mux_mode` attributes and may
+/// override changes made through asusd, so the UI warns about it.
+pub async fn is_supergfxd_running() -> bool {
+    let Ok(conn) = system_bus_connection().await else {
+        return false;
+    };
+    let Ok(bus) = zbus::fdo::DBusProxy::new(&conn).await else {
+        return false;
+    };
+    let Ok(name) = zbus::names::BusName::try_from(SUPERGFXD_BUS_NAME) else {
+        return false;
+    };
+    bus.name_has_owner(name).await.unwrap_or(false)
+}
+
+/// Reads the active GPU mode from the asusd armoury attributes.
 pub async fn get_gpu_mode() -> Result<GfxMode, String> {
-    let proxy = supergfx_proxy().await?;
-    proxy
-        .mode()
-        .await
-        .map(GfxMode::from)
-        .map_err(|e| t!("error_gpu_mode_read", error = e.to_string()).to_string())
+    let attrs = read_gpu_attrs().await;
+    if !attrs.any_available() {
+        return Err(t!("error_gpu_mode_read", error = t!("gpu_switching_unsupported").to_string()).to_string());
+    }
+    Ok(attrs.mode())
 }
 
-/// Returns the GPU modes that `supergfxctl` reports as available for switching.
+/// Returns the GPU modes this laptop can switch to.
 ///
-/// Note: the daemon may omit the currently active mode from this list.
+/// `Hybrid` is always included; `Integrated` requires `dgpu_disable` and
+/// `Ultimate` requires `gpu_mux_mode`.
 pub async fn get_supported_gpu_modes() -> Result<Vec<GfxMode>, String> {
-    let proxy = supergfx_proxy().await?;
-    proxy
-        .supported()
-        .await
-        .map(|v| v.into_iter().map(GfxMode::from).collect())
-        .map_err(|e| t!("error_gpu_mode_read", error = e.to_string()).to_string())
+    let attrs = read_gpu_attrs().await;
+    if !attrs.any_available() {
+        return Err(t!("error_gpu_mode_read", error = t!("gpu_switching_unsupported").to_string()).to_string());
+    }
+    Ok(attrs.supported_modes())
 }
 
-/// Requests a GPU mode switch via `supergfxctl` and returns the requested mode on success.
-///
-/// The daemon queues the change and returns the *currently active* mode (not the requested one),
-/// because the switch only takes effect after a reboot or display-server restart.
-/// We therefore ignore the return value and echo back `mode` to avoid confusing log output.
-pub async fn set_gpu_mode(mode: GfxMode) -> Result<GfxMode, String> {
-    let proxy = supergfx_proxy().await?;
-    proxy
-        .set_mode(mode as u32)
+/// Writes `value` to the attribute behind `proxy` unless it already holds it.
+async fn write_gpu_attr(
+    proxy: Result<&'static AsusArmouryProxy<'static>, String>,
+    current: Option<i32>,
+    value: i32,
+) -> Result<(), String> {
+    if current == Some(value) {
+        return Ok(());
+    }
+    if current.is_none() {
+        return Err(t!("error_gpu_mode_write", error = t!("gpu_switching_unsupported").to_string()).to_string());
+    }
+    proxy?
+        .set_current_value(value)
         .await
-        .map(|_| mode)
         .map_err(|e| t!("error_gpu_mode_write", error = e.to_string()).to_string())
+}
+
+/// Requests a GPU mode switch via asusd and returns the requested mode on success.
+///
+/// The firmware rejects disabling the dGPU while the MUX routes to it, and
+/// switching the MUX to the dGPU while it is disabled, so the two attributes
+/// are written in a mode-dependent order. The change applies after a reboot.
+pub async fn set_gpu_mode(mode: GfxMode) -> Result<GfxMode, String> {
+    let attrs = read_gpu_attrs().await;
+    match mode {
+        GfxMode::Hybrid => {
+            if attrs.dgpu_disable.is_some() {
+                write_gpu_attr(dgpu_disable_proxy().await, attrs.dgpu_disable, 0).await?;
+            }
+            if attrs.gpu_mux_mode.is_some() {
+                write_gpu_attr(gpu_mux_mode_proxy().await, attrs.gpu_mux_mode, 1).await?;
+            }
+        }
+        GfxMode::Integrated => {
+            if attrs.gpu_mux_mode.is_some() {
+                write_gpu_attr(gpu_mux_mode_proxy().await, attrs.gpu_mux_mode, 1).await?;
+            }
+            write_gpu_attr(dgpu_disable_proxy().await, attrs.dgpu_disable, 1).await?;
+        }
+        GfxMode::Ultimate => {
+            if attrs.dgpu_disable.is_some() {
+                write_gpu_attr(dgpu_disable_proxy().await, attrs.dgpu_disable, 0).await?;
+            }
+            write_gpu_attr(gpu_mux_mode_proxy().await, attrs.gpu_mux_mode, 0).await?;
+        }
+    }
+    Ok(mode)
 }
 
 #[zbus::proxy(
@@ -856,4 +974,47 @@ pub async fn set_aura_led_power(path: &str, power: LaptopAuraPower) -> Result<()
         .set_led_power(power)
         .await
         .map_err(|e| t!("error_aura_write", error = e.to_string()).to_string())
+}
+
+#[cfg(test)]
+mod gpu_tests {
+    use super::{GfxMode, GpuAttrs};
+
+    fn attrs(dgpu_disable: Option<i32>, gpu_mux_mode: Option<i32>) -> GpuAttrs {
+        GpuAttrs { dgpu_disable, gpu_mux_mode }
+    }
+
+    #[test]
+    fn mode_from_attrs() {
+        assert_eq!(attrs(Some(0), Some(1)).mode(), GfxMode::Hybrid);
+        assert_eq!(attrs(Some(1), Some(1)).mode(), GfxMode::Integrated);
+        assert_eq!(attrs(Some(0), Some(0)).mode(), GfxMode::Ultimate);
+        assert_eq!(attrs(Some(0), None).mode(), GfxMode::Hybrid);
+        assert_eq!(attrs(Some(1), None).mode(), GfxMode::Integrated);
+    }
+
+    #[test]
+    fn supported_modes_follow_exposed_attrs() {
+        assert!(!attrs(None, None).any_available());
+        assert_eq!(
+            attrs(Some(0), None).supported_modes(),
+            vec![GfxMode::Hybrid, GfxMode::Integrated]
+        );
+        assert_eq!(
+            attrs(Some(0), Some(1)).supported_modes(),
+            vec![GfxMode::Hybrid, GfxMode::Integrated, GfxMode::Ultimate]
+        );
+    }
+
+    #[test]
+    fn legacy_config_values_map_to_new_modes() {
+        assert_eq!(GfxMode::from(0), GfxMode::Hybrid);
+        assert_eq!(GfxMode::from(1), GfxMode::Integrated);
+        // Former supergfxctl NvidiaNoModeset / Vfio / AsusEgpu.
+        assert_eq!(GfxMode::from(2), GfxMode::Hybrid);
+        assert_eq!(GfxMode::from(3), GfxMode::Hybrid);
+        assert_eq!(GfxMode::from(4), GfxMode::Hybrid);
+        // Former AsusMuxDiscreet.
+        assert_eq!(GfxMode::from(5), GfxMode::Ultimate);
+    }
 }
