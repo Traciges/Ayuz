@@ -64,6 +64,12 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="1.1.12" date="2026-11-28">
+      <description>
+        <p
+        >GPU mode switching now uses asusd directly (dgpu_disable / gpu_mux_mode) instead of the deprecated supergfxctl. Available modes are Hybrid, Integrated and Ultimate, depending on what the laptop supports. Ayuz warns if supergfxd is still running, since it may override the selected mode.</p>
+      </description>
+    </release>
     <release version="1.1.11" date="2026-11-20">
       <description>
         <p
