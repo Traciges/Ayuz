@@ -17,8 +17,14 @@
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use super::migration::LegacyAppConfig;
+
+static CONFIG_CACHE: Mutex<Option<AppConfig>> = Mutex::new(None);
+static SAVE_LOCK: Mutex<()> = Mutex::new(());
+static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn default_language() -> String {
     "en".to_string()
@@ -273,7 +279,7 @@ impl AppConfig {
         Self::config_dir().map(|dir| dir.join("config.json"))
     }
 
-    pub fn load() -> Self {
+    fn load_from_disk() -> Self {
         let Some(path) = Self::config_path() else {
             let mut c = Self::default();
             c.ensure_default_profile();
@@ -287,7 +293,31 @@ impl AppConfig {
         config
     }
 
-    pub fn save(&self) {
+    pub fn load() -> Self {
+        let mut guard = CONFIG_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cached) = guard.as_ref() {
+            return cached.clone();
+        }
+        let loaded = Self::load_from_disk();
+        *guard = Some(loaded.clone());
+        loaded
+    }
+
+    /// Drops the in-memory cache so the next [`AppConfig::load`] re-reads from disk
+    /// (e.g. after legacy migration replaces `config.json`).
+    pub fn invalidate_cache() {
+        let mut guard = CONFIG_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
+    }
+
+    fn write_to_disk(&self) {
+        let _save_guard = SAVE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(path) = Self::config_path() else {
             return;
         };
@@ -295,14 +325,44 @@ impl AppConfig {
             let _ = fs::create_dir_all(parent);
         }
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(&path, json);
+            let tmp_path = path.with_extension("json.tmp");
+            if fs::write(&tmp_path, &json).is_ok() {
+                if fs::rename(&tmp_path, &path).is_err() {
+                    let _ = fs::write(&path, &json);
+                    let _ = fs::remove_file(&tmp_path);
+                }
+            } else {
+                let _ = fs::write(&path, &json);
+            }
+        }
+    }
+
+    pub fn save(&self) {
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+        let snapshot = self.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                // Skip stale snapshots superseded by a newer update.
+                if SAVE_SEQ.load(Ordering::Acquire) != seq {
+                    return;
+                }
+                snapshot.write_to_disk();
+            });
+        } else {
+            snapshot.write_to_disk();
         }
     }
 
     pub fn update(f: impl FnOnce(&mut Self)) {
-        let mut config = Self::load();
-        f(&mut config);
-        config.save();
+        let snapshot = {
+            let mut guard = CONFIG_CACHE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let config = guard.get_or_insert_with(Self::load_from_disk);
+            f(config);
+            config.clone()
+        };
+        snapshot.save();
     }
 
     /// Returns a reference to the currently active profile.

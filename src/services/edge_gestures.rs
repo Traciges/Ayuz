@@ -182,24 +182,19 @@ pub async fn run_gesture_loop(mut shutdown: watch::Receiver<bool>) {
                             let dy = value - *last_y;
                             if dy.abs() >= STEP_THRESHOLD {
                                 *last_y = value;
-                                run_action(
-                                    "pactl",
-                                    &["set-sink-mute", "@DEFAULT_SINK@", "0"],
-                                )
-                                .await;
-                                if dy < 0 {
+                                let delta = if dy < 0 { "+5%" } else { "-5%" };
+                                tokio::spawn(async move {
                                     run_action(
                                         "pactl",
-                                        &["set-sink-volume", "@DEFAULT_SINK@", "+5%"],
+                                        &["set-sink-mute", "@DEFAULT_SINK@", "0"],
                                     )
                                     .await;
-                                } else {
                                     run_action(
                                         "pactl",
-                                        &["set-sink-volume", "@DEFAULT_SINK@", "-5%"],
+                                        &["set-sink-volume", "@DEFAULT_SINK@", delta],
                                     )
                                     .await;
-                                }
+                                });
                             }
                         }
                         GestureState::RightEdge { last_y } => {
@@ -208,18 +203,20 @@ pub async fn run_gesture_loop(mut shutdown: watch::Receiver<bool>) {
                                 *last_y = value;
                                 let delta = if dy < 0 { 5 } else { -5 };
                                 let arg = if delta > 0 { "5%+" } else { "5%-" };
-                                if is_kde_desktop() {
-                                    if let Err(e) =
-                                        kde_brightness::adjust_brightness_relative(delta).await
-                                    {
-                                        tracing::warn!(
-                                            "PowerDevil setBrightness failed, falling back to brightnessctl: {e}"
-                                        );
+                                tokio::spawn(async move {
+                                    if is_kde_desktop() {
+                                        if let Err(e) =
+                                            kde_brightness::adjust_brightness_relative(delta).await
+                                        {
+                                            tracing::warn!(
+                                                "PowerDevil setBrightness failed, falling back to brightnessctl: {e}"
+                                            );
+                                            run_action("brightnessctl", &["set", arg]).await;
+                                        }
+                                    } else {
                                         run_action("brightnessctl", &["set", arg]).await;
                                     }
-                                } else {
-                                    run_action("brightnessctl", &["set", arg]).await;
-                                }
+                                });
                             }
                         }
                         _ => {}

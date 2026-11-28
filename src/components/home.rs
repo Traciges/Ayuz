@@ -192,8 +192,25 @@ async fn system_battery_capacities() -> Vec<u8> {
     caps
 }
 
+/// Computes root filesystem usage percentage via `statvfs`, matching `df`
+/// (`used / (used + available_for_unprivileged)`) without spawning a subprocess.
+fn root_disk_usage_percent() -> Option<u64> {
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c"/"` is a valid NUL-terminated path and `stat` is a valid out-pointer.
+    let rc = unsafe { libc::statvfs(c"/".as_ptr(), &mut stat) };
+    if rc != 0 || stat.f_blocks == 0 {
+        return None;
+    }
+    let used = stat.f_blocks.saturating_sub(stat.f_bfree);
+    let non_root_total = used.saturating_add(stat.f_bavail);
+    if non_root_total == 0 {
+        return None;
+    }
+    Some((used as u128 * 100 / non_root_total as u128) as u64)
+}
+
 async fn fetch_metrics() -> HomeCommandOutput {
-    let battery = {
+    let battery_fut = async {
         let caps = system_battery_capacities().await;
         if caps.is_empty() {
             "N/A".to_string()
@@ -203,68 +220,68 @@ async fn fetch_metrics() -> HomeCommandOutput {
         }
     };
 
-    let cpu = {
-        let load = tokio::fs::read_to_string(SYS_LOAD_AVG)
-            .await
+    let cpu_fut = async {
+        let (load_res, temp_res) = tokio::join!(
+            tokio::fs::read_to_string(SYS_LOAD_AVG),
+            cpu_temp_millideg(
+                std::path::Path::new(SYS_HWMON_DIR),
+                std::path::Path::new(SYS_THERMAL_ZONE0_TEMP),
+            )
+        );
+        let load = load_res
             .map(|s| s.split_whitespace().next().unwrap_or("?").to_string())
             .unwrap_or_else(|_| "?".to_string());
 
-        let temp = cpu_temp_millideg(
-            std::path::Path::new(SYS_HWMON_DIR),
-            std::path::Path::new(SYS_THERMAL_ZONE0_TEMP),
-        )
-        .await
-        .map(|millideg| format!("{}°C", millideg / 1000))
-        .unwrap_or_else(|| "?°C".to_string());
+        let temp = temp_res
+            .map(|millideg| format!("{}°C", millideg / 1000))
+            .unwrap_or_else(|| "?°C".to_string());
 
-        format!("{}% | {}", load, temp)
+        format!("{} | {}", load, temp)
     };
 
-    let ram = tokio::fs::read_to_string(SYS_MEM_INFO)
-        .await
-        .map(|s| {
-            let mut total: u64 = 0;
-            let mut available: u64 = 0;
-            for line in s.lines() {
-                if line.starts_with("MemTotal:") {
-                    total = line
-                        .split_whitespace()
-                        .nth(1)
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(0);
-                } else if line.starts_with("MemAvailable:") {
-                    available = line
-                        .split_whitespace()
-                        .nth(1)
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(0);
+    let ram_fut = async {
+        tokio::fs::read_to_string(SYS_MEM_INFO)
+            .await
+            .map(|s| {
+                let mut total: u64 = 0;
+                let mut available: u64 = 0;
+                for line in s.lines() {
+                    if line.starts_with("MemTotal:") {
+                        total = line
+                            .split_whitespace()
+                            .nth(1)
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(0);
+                    } else if line.starts_with("MemAvailable:") {
+                        available = line
+                            .split_whitespace()
+                            .nth(1)
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(0);
+                    }
+                    if total > 0 && available > 0 {
+                        break;
+                    }
                 }
-                if total > 0 && available > 0 {
-                    break;
+                if total > 0 && available <= total {
+                    format!("{}%", (total - available) * 100 / total)
+                } else {
+                    "N/A".to_string()
                 }
-            }
-            if total > 0 && available <= total {
-                format!("{}%", (total - available) * 100 / total)
-            } else {
-                "N/A".to_string()
-            }
-        })
-        .unwrap_or_else(|_| "N/A".to_string());
+            })
+            .unwrap_or_else(|_| "N/A".to_string())
+    };
 
-    let disk = tokio::process::Command::new("df")
-        .args(["-h", "/"])
-        .output()
-        .await
-        .map(|o| {
-            let stdout = String::from_utf8_lossy(&o.stdout);
-            stdout
-                .lines()
-                .nth(1)
-                .and_then(|line| line.split_whitespace().nth(4))
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| "N/A".to_string())
-        })
-        .unwrap_or_else(|_| "N/A".to_string());
+    let disk_fut = async {
+        tokio::task::spawn_blocking(root_disk_usage_percent)
+            .await
+            .ok()
+            .flatten()
+            .map(|pct| format!("{pct}%"))
+            .unwrap_or_else(|| "N/A".to_string())
+    };
+
+    let (battery, cpu, ram, disk) = tokio::join!(battery_fut, cpu_fut, ram_fut, disk_fut);
 
     HomeCommandOutput::MetricsRefreshed {
         battery,
@@ -384,12 +401,12 @@ async fn cpu_temp_millideg(hwmon_dir: &std::path::Path, fallback: &std::path::Pa
 fn build_profile_card(
     profile: &Profile,
     active_id: &str,
+    can_delete: bool,
     sender: &ComponentSender<HomeModel>,
 ) -> gtk::Widget {
     let is_active = profile.id == active_id;
     let id = profile.id.clone();
     let name = profile.name.clone();
-    let is_default = profile.name == "Default";
 
     // Main button (card)
     let icon = gtk::Image::from_icon_name(&profile.icon);
@@ -456,7 +473,7 @@ fn build_profile_card(
     delete_btn.add_css_class("flat");
     delete_btn.add_css_class("destructive-action");
     delete_btn.set_halign(gtk::Align::Fill);
-    delete_btn.set_sensitive(!is_default);
+    delete_btn.set_sensitive(can_delete);
 
     let menu_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -485,7 +502,9 @@ fn build_profile_card(
         let sender = sender.clone();
         let id = id.clone();
         let name = profile.name.clone();
+        let popover = popover.clone();
         rename_btn.connect_clicked(move |_| {
+            popover.popdown();
             sender.input(HomeMsg::RenameProfile {
                 id: id.clone(),
                 current_name: name.clone(),
@@ -495,14 +514,18 @@ fn build_profile_card(
     {
         let sender = sender.clone();
         let id = id.clone();
+        let popover = popover.clone();
         icon_btn.connect_clicked(move |_| {
+            popover.popdown();
             sender.input(HomeMsg::ChangeProfileIcon { id: id.clone() });
         });
     }
     {
         let sender = sender.clone();
         let id = id.clone();
+        let popover = popover.clone();
         delete_btn.connect_clicked(move |_| {
+            popover.popdown();
             sender.input(HomeMsg::DeleteProfile(id.clone()));
         });
     }
@@ -595,7 +618,7 @@ impl Component for HomeModel {
 
     fn init(
         _init: Self::Init,
-        _root: Self::Root,
+        root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
         let product_name_label = gtk::Label::new(Some(&t!("home_loading")));
@@ -768,13 +791,50 @@ impl Component for HomeModel {
                 .drop_on_shutdown()
         });
 
-        // Fetch metrics immediately, then every 5 seconds, cancelled on shutdown.
+        // Pause periodic metric refreshes while the Home page is unmapped (e.g.
+        // window hidden in tray or another tab selected); wake immediately on map.
+        let is_mapped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(root.is_mapped()));
+        let map_notify = std::sync::Arc::new(tokio::sync::Notify::new());
+        {
+            let is_mapped = is_mapped.clone();
+            let map_notify = map_notify.clone();
+            root.connect_map(move |_| {
+                is_mapped.store(true, std::sync::atomic::Ordering::Relaxed);
+                map_notify.notify_one();
+            });
+        }
+        {
+            let is_mapped = is_mapped.clone();
+            root.connect_unmap(move |_| {
+                is_mapped.store(false, std::sync::atomic::Ordering::Relaxed);
+            });
+        }
+
+        // Fetch metrics immediately, then every 5 seconds while visible, cancelled on shutdown.
         sender.command(move |out, shutdown| {
             shutdown
                 .register(async move {
+                    out.emit(fetch_metrics().await);
                     loop {
-                        out.emit(fetch_metrics().await);
-                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        if !is_mapped.load(std::sync::atomic::Ordering::Relaxed) {
+                            map_notify.notified().await;
+                            if is_mapped.load(std::sync::atomic::Ordering::Relaxed) {
+                                out.emit(fetch_metrics().await);
+                            }
+                            continue;
+                        }
+                        tokio::select! {
+                            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+                                if is_mapped.load(std::sync::atomic::Ordering::Relaxed) {
+                                    out.emit(fetch_metrics().await);
+                                }
+                            }
+                            _ = map_notify.notified() => {
+                                if is_mapped.load(std::sync::atomic::Ordering::Relaxed) {
+                                    out.emit(fetch_metrics().await);
+                                }
+                            }
+                        }
                     }
                 })
                 .drop_on_shutdown()
@@ -783,7 +843,7 @@ impl Component for HomeModel {
         ComponentParts { model, widgets }
     }
 
-    fn update(&mut self, msg: HomeMsg, sender: ComponentSender<Self>, _root: &Self::Root) {
+    fn update(&mut self, msg: HomeMsg, sender: ComponentSender<Self>, root: &Self::Root) {
         match msg {
             HomeMsg::RevealSerial => {
                 self.reveal_button.set_sensitive(false);
@@ -826,8 +886,9 @@ impl Component for HomeModel {
 
                 let sender_clone = sender.clone();
                 let entry_clone = entry.clone();
+                let parent = root.clone();
                 glib::spawn_future_local(async move {
-                    let response = dialog.choose_future(None::<&gtk::Widget>).await;
+                    let response = dialog.choose_future(Some(&parent)).await;
                     if &*response == "create" {
                         let name = entry_clone.text().to_string();
                         if name.is_empty() {
@@ -844,7 +905,7 @@ impl Component for HomeModel {
                                 crate::services::config::Profile {
                                     id: id.clone(),
                                     name,
-                                    icon: "star-symbolic".to_string(),
+                                    icon: "starred-symbolic".to_string(),
                                     ..active
                                 }
                             };
@@ -872,8 +933,9 @@ impl Component for HomeModel {
 
                 let sender_clone = sender.clone();
                 let entry_clone = entry.clone();
+                let parent = root.clone();
                 glib::spawn_future_local(async move {
-                    let response = dialog.choose_future(None::<&gtk::Widget>).await;
+                    let response = dialog.choose_future(Some(&parent)).await;
                     if &*response == "confirm" {
                         let name = entry_clone.text().to_string();
                         if !name.is_empty() {
@@ -893,8 +955,13 @@ impl Component for HomeModel {
             }
 
             HomeMsg::ChangeProfileIcon { id } => {
-                let selected_icon: Rc<RefCell<String>> =
-                    Rc::new(RefCell::new("computer-symbolic".to_string()));
+                let initial_icon = self
+                    .profiles
+                    .iter()
+                    .find(|p| p.id == id)
+                    .map(|p| p.icon.clone())
+                    .unwrap_or_else(|| "computer-symbolic".to_string());
+                let selected_icon: Rc<RefCell<String>> = Rc::new(RefCell::new(initial_icon.clone()));
 
                 let flow = gtk::FlowBox::new();
                 flow.set_selection_mode(gtk::SelectionMode::None);
@@ -904,17 +971,30 @@ impl Component for HomeModel {
                 flow.set_margin_top(8);
                 flow.set_margin_bottom(8);
 
+                let buttons: Rc<RefCell<Vec<gtk::Button>>> = Rc::new(RefCell::new(Vec::new()));
                 for &icon_name in PROFILE_ICONS {
                     let icon_img = gtk::Image::from_icon_name(icon_name);
                     icon_img.set_pixel_size(32);
                     let icon_btn = gtk::Button::new();
                     icon_btn.set_child(Some(&icon_img));
-                    icon_btn.add_css_class("flat");
+                    if icon_name == initial_icon {
+                        icon_btn.add_css_class("suggested-action");
+                    } else {
+                        icon_btn.add_css_class("flat");
+                    }
 
                     let selected = selected_icon.clone();
-                    icon_btn.connect_clicked(move |_| {
+                    let buttons_c = buttons.clone();
+                    icon_btn.connect_clicked(move |clicked_btn| {
                         *selected.borrow_mut() = icon_name.to_string();
+                        for btn in buttons_c.borrow().iter() {
+                            btn.remove_css_class("suggested-action");
+                            btn.add_css_class("flat");
+                        }
+                        clicked_btn.remove_css_class("flat");
+                        clicked_btn.add_css_class("suggested-action");
                     });
+                    buttons.borrow_mut().push(icon_btn.clone());
                     flow.append(&icon_btn);
                 }
 
@@ -928,8 +1008,9 @@ impl Component for HomeModel {
                 dialog.set_close_response("cancel");
 
                 let sender_clone = sender.clone();
+                let parent = root.clone();
                 glib::spawn_future_local(async move {
-                    let response = dialog.choose_future(None::<&gtk::Widget>).await;
+                    let response = dialog.choose_future(Some(&parent)).await;
                     if &*response == "confirm" {
                         let icon = selected_icon.borrow().clone();
                         sender_clone.input(HomeMsg::ConfirmIconChange { id, icon });
@@ -947,6 +1028,9 @@ impl Component for HomeModel {
             }
 
             HomeMsg::DeleteProfile(id) => {
+                if self.profiles.len() <= 1 {
+                    return;
+                }
                 let dialog = adw::AlertDialog::builder()
                     .heading(t!("home_profile_delete_heading").as_ref())
                     .body(t!("home_profile_delete_body").as_ref())
@@ -957,18 +1041,27 @@ impl Component for HomeModel {
                 dialog.set_close_response("cancel");
 
                 let sender_clone = sender.clone();
+                let parent = root.clone();
                 glib::spawn_future_local(async move {
-                    let response = dialog.choose_future(None::<&gtk::Widget>).await;
+                    let response = dialog.choose_future(Some(&parent)).await;
                     if &*response == "delete" {
+                        let mut switched_to: Option<String> = None;
                         AppConfig::update(|c| {
+                            if c.profiles.len() <= 1 {
+                                return;
+                            }
                             c.profiles.retain(|p| p.id != id);
                             if c.active_profile_id == id {
                                 if let Some(first) = c.profiles.first() {
                                     c.active_profile_id = first.id.clone();
+                                    switched_to = Some(first.id.clone());
                                 }
                             }
                         });
                         sender_clone.input(HomeMsg::RefreshProfiles);
+                        if let Some(new_id) = switched_to {
+                            let _ = sender_clone.output(HomeOutput::ActivateProfile(new_id));
+                        }
                     }
                 });
             }
@@ -1046,8 +1139,9 @@ impl HomeModel {
         while let Some(child) = self.profiles_flow.first_child() {
             self.profiles_flow.remove(&child);
         }
+        let can_delete = self.profiles.len() > 1;
         for profile in &self.profiles {
-            let card = build_profile_card(profile, &self.active_profile_id, sender);
+            let card = build_profile_card(profile, &self.active_profile_id, can_delete, sender);
             self.profiles_flow.append(&card);
         }
         let add_card = build_add_profile_card(sender);

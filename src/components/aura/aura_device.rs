@@ -14,7 +14,9 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see https://www.gnu.org/licenses/.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use gtk4 as gtk;
 use gtk4::gdk::RGBA;
@@ -49,6 +51,10 @@ const BRIGHTNESS_KEYS: &[&str] = &[
 pub struct AuraDeviceModel {
     info: AuraDeviceInfo,
     initialised: bool,
+    /// Suppresses GTK notify signals emitted synchronously while we update widgets programmatically.
+    syncing: Rc<Cell<bool>>,
+    /// Queues a `LoadProfile` arriving before async `InitData` finishes.
+    pending_profile: Option<AuraDeviceMsg>,
 
     supported_modes: Vec<AuraModeNum>,
     supported_zones: Vec<AuraZone>,
@@ -81,6 +87,7 @@ pub struct AuraDeviceModel {
     speed_row: adw::ComboRow,
     direction_row: adw::ComboRow,
     power_expander: adw::ExpanderRow,
+    power_rows: Vec<adw::ActionRow>,
     power_switches: Vec<(PowerZones, gtk::Switch, gtk::Switch, gtk::Switch, gtk::Switch)>,
 }
 
@@ -211,18 +218,30 @@ impl Component for AuraDeviceModel {
         _root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
+        let syncing = Rc::new(Cell::new(false));
+
         let mode_combo = adw::ComboRow::new();
         mode_combo.set_model(Some(&gtk::StringList::new(&[&t!("aura_mode_static")])));
         mode_combo.connect_selected_notify({
             let sender = sender.clone();
-            move |row| sender.input(AuraDeviceMsg::ChangeMode(row.selected()))
+            let syncing = syncing.clone();
+            move |row| {
+                if !syncing.get() {
+                    sender.input(AuraDeviceMsg::ChangeMode(row.selected()));
+                }
+            }
         });
 
         let zone_row = adw::ComboRow::new();
         zone_row.set_model(Some(&gtk::StringList::new(&[&t!("aura_zone_none")])));
         zone_row.connect_selected_notify({
             let sender = sender.clone();
-            move |row| sender.input(AuraDeviceMsg::ChangeZone(row.selected()))
+            let syncing = syncing.clone();
+            move |row| {
+                if !syncing.get() {
+                    sender.input(AuraDeviceMsg::ChangeZone(row.selected()));
+                }
+            }
         });
 
         let brightness_combo = adw::ComboRow::new();
@@ -231,14 +250,24 @@ impl Component for AuraDeviceModel {
         brightness_combo.set_model(Some(&gtk::StringList::new(&bright_refs)));
         brightness_combo.connect_selected_notify({
             let sender = sender.clone();
-            move |row| sender.input(AuraDeviceMsg::ChangeBrightness(row.selected()))
+            let syncing = syncing.clone();
+            move |row| {
+                if !syncing.get() {
+                    sender.input(AuraDeviceMsg::ChangeBrightness(row.selected()));
+                }
+            }
         });
 
         let colour1_button = gtk::ColorDialogButton::new(Some(gtk::ColorDialog::new()));
         colour1_button.set_valign(gtk::Align::Center);
         colour1_button.connect_rgba_notify({
             let sender = sender.clone();
-            move |btn| sender.input(AuraDeviceMsg::ChangeColour1(btn.rgba()))
+            let syncing = syncing.clone();
+            move |btn| {
+                if !syncing.get() {
+                    sender.input(AuraDeviceMsg::ChangeColour1(btn.rgba()));
+                }
+            }
         });
         let colour1_row = adw::ActionRow::new();
         colour1_row.add_suffix(&colour1_button);
@@ -247,7 +276,12 @@ impl Component for AuraDeviceModel {
         colour2_button.set_valign(gtk::Align::Center);
         colour2_button.connect_rgba_notify({
             let sender = sender.clone();
-            move |btn| sender.input(AuraDeviceMsg::ChangeColour2(btn.rgba()))
+            let syncing = syncing.clone();
+            move |btn| {
+                if !syncing.get() {
+                    sender.input(AuraDeviceMsg::ChangeColour2(btn.rgba()));
+                }
+            }
         });
         let colour2_row = adw::ActionRow::new();
         colour2_row.add_suffix(&colour2_button);
@@ -258,7 +292,12 @@ impl Component for AuraDeviceModel {
         speed_row.set_model(Some(&gtk::StringList::new(&speed_refs)));
         speed_row.connect_selected_notify({
             let sender = sender.clone();
-            move |row| sender.input(AuraDeviceMsg::ChangeSpeed(row.selected()))
+            let syncing = syncing.clone();
+            move |row| {
+                if !syncing.get() {
+                    sender.input(AuraDeviceMsg::ChangeSpeed(row.selected()));
+                }
+            }
         });
 
         let direction_row = adw::ComboRow::new();
@@ -267,7 +306,12 @@ impl Component for AuraDeviceModel {
         direction_row.set_model(Some(&gtk::StringList::new(&dir_refs)));
         direction_row.connect_selected_notify({
             let sender = sender.clone();
-            move |row| sender.input(AuraDeviceMsg::ChangeDirection(row.selected()))
+            let syncing = syncing.clone();
+            move |row| {
+                if !syncing.get() {
+                    sender.input(AuraDeviceMsg::ChangeDirection(row.selected()));
+                }
+            }
         });
 
         let power_expander = adw::ExpanderRow::new();
@@ -275,6 +319,8 @@ impl Component for AuraDeviceModel {
         let model = AuraDeviceModel {
             info: info.clone(),
             initialised: false,
+            syncing,
+            pending_profile: None,
             supported_modes: Vec::new(),
             supported_zones: vec![AuraZone::None],
             supported_brightness_levels: vec![0, 1, 2, 3],
@@ -298,6 +344,7 @@ impl Component for AuraDeviceModel {
             speed_row,
             direction_row,
             power_expander,
+            power_rows: Vec::new(),
             power_switches: Vec::new(),
         };
 
@@ -316,6 +363,9 @@ impl Component for AuraDeviceModel {
     fn update(&mut self, msg: AuraDeviceMsg, sender: ComponentSender<Self>, _root: &Self::Root) {
         match msg {
             AuraDeviceMsg::ChangeMode(idx) => {
+                if !self.initialised {
+                    return;
+                }
                 let Some(&mode) = self.supported_modes.get(idx as usize) else {
                     return;
                 };
@@ -326,13 +376,18 @@ impl Component for AuraDeviceModel {
                 self.current_mode = mode;
                 if let Some(cached) = self.effect_cache.get(&(mode as u32)).cloned() {
                     self.apply_effect_to_state(&cached);
+                    self.syncing.set(true);
                     self.sync_colour_widgets();
                     self.sync_speed_direction_widgets();
+                    self.syncing.set(false);
                 }
                 self.persist_keyboard_to_profile();
                 self.send_effect(sender);
             }
             AuraDeviceMsg::ChangeZone(idx) => {
+                if !self.initialised {
+                    return;
+                }
                 let Some(&zone) = self.supported_zones.get(idx as usize) else {
                     return;
                 };
@@ -344,16 +399,22 @@ impl Component for AuraDeviceModel {
                 self.send_effect(sender);
             }
             AuraDeviceMsg::ChangeBrightness(idx) => {
-                if idx == self.current_brightness {
+                if !self.initialised {
                     return;
                 }
-                self.current_brightness = idx;
+                let Some(&level) = self.supported_brightness_levels.get(idx as usize) else {
+                    return;
+                };
+                if level == self.current_brightness {
+                    return;
+                }
+                self.current_brightness = level;
                 self.persist_keyboard_to_profile();
                 let path = self.info.path.clone();
                 sender.command(move |out, shutdown| {
                     shutdown
                         .register(async move {
-                            match dbus::set_aura_brightness(&path, idx).await {
+                            match dbus::set_aura_brightness(&path, level).await {
                                 Ok(_) => out.emit(AuraDeviceCmd::Persisted),
                                 Err(e) => out.emit(AuraDeviceCmd::Error(e)),
                             }
@@ -362,6 +423,9 @@ impl Component for AuraDeviceModel {
                 });
             }
             AuraDeviceMsg::ChangeColour1(rgba) => {
+                if !self.initialised {
+                    return;
+                }
                 let c = rgba_to_colour(rgba);
                 if c == self.current_colour1 {
                     return;
@@ -371,6 +435,9 @@ impl Component for AuraDeviceModel {
                 self.send_effect(sender);
             }
             AuraDeviceMsg::ChangeColour2(rgba) => {
+                if !self.initialised {
+                    return;
+                }
                 let c = rgba_to_colour(rgba);
                 if c == self.current_colour2 {
                     return;
@@ -380,6 +447,9 @@ impl Component for AuraDeviceModel {
                 self.send_effect(sender);
             }
             AuraDeviceMsg::ChangeSpeed(idx) => {
+                if !self.initialised {
+                    return;
+                }
                 let Some(s) = SPEED_VALUES.get(idx as usize) else {
                     return;
                 };
@@ -391,6 +461,9 @@ impl Component for AuraDeviceModel {
                 self.send_effect(sender);
             }
             AuraDeviceMsg::ChangeDirection(idx) => {
+                if !self.initialised {
+                    return;
+                }
                 let Some(d) = DIRECTION_VALUES.get(idx as usize) else {
                     return;
                 };
@@ -402,14 +475,23 @@ impl Component for AuraDeviceModel {
                 self.send_effect(sender);
             }
             AuraDeviceMsg::PowerToggle(zone, field, value) => {
-                if let Some(state) = self.power_state.states.iter_mut().find(|s| s.zone == zone) {
-                    match field {
-                        PowerField::Boot => state.boot = value,
-                        PowerField::Awake => state.awake = value,
-                        PowerField::Sleep => state.sleep = value,
-                        PowerField::Shutdown => state.shutdown = value,
-                    }
+                if !self.initialised {
+                    return;
                 }
+                let Some(state) = self.power_state.states.iter_mut().find(|s| s.zone == zone)
+                else {
+                    return;
+                };
+                let slot = match field {
+                    PowerField::Boot => &mut state.boot,
+                    PowerField::Awake => &mut state.awake,
+                    PowerField::Sleep => &mut state.sleep,
+                    PowerField::Shutdown => &mut state.shutdown,
+                };
+                if *slot == value {
+                    return;
+                }
+                *slot = value;
                 let path = self.info.path.clone();
                 let power = self.power_state.clone();
                 sender.command(move |out, shutdown| {
@@ -437,6 +519,19 @@ impl Component for AuraDeviceModel {
                 direction,
             } => {
                 if !self.initialised {
+                    self.pending_profile = Some(AuraDeviceMsg::LoadProfile {
+                        mode,
+                        zone,
+                        brightness,
+                        colour_r,
+                        colour_g,
+                        colour_b,
+                        colour2_r,
+                        colour2_g,
+                        colour2_b,
+                        speed,
+                        direction,
+                    });
                     return;
                 }
                 self.current_mode = AuraModeNum::from(mode);
@@ -455,11 +550,13 @@ impl Component for AuraDeviceModel {
                 self.current_speed = speed;
                 self.current_direction = direction;
 
+                self.syncing.set(true);
                 self.sync_mode_widget();
                 self.sync_zone_widget();
-                self.brightness_combo.set_selected(self.current_brightness);
+                self.sync_brightness_widget();
                 self.sync_colour_widgets();
                 self.sync_speed_direction_widgets();
+                self.syncing.set(false);
 
                 let path = self.info.path.clone();
                 let effect = self.build_effect();
@@ -505,26 +602,39 @@ impl Component for AuraDeviceModel {
                 } else {
                     supported_zones
                 };
-                self.supported_brightness_levels = supported_brightness_levels;
+                let valid_levels: Vec<u32> = supported_brightness_levels
+                    .into_iter()
+                    .filter(|&lvl| (lvl as usize) < BRIGHTNESS_KEYS.len())
+                    .collect();
+                self.supported_brightness_levels = if valid_levels.is_empty() {
+                    vec![0, 1, 2, 3]
+                } else {
+                    valid_levels
+                };
                 self.supported_power_zones = supported_power_zones;
                 self.effect_cache = all_modes;
                 self.power_state = power_state;
                 self.apply_effect_to_state(&current_effect);
                 self.current_brightness = brightness.min(3);
 
+                self.syncing.set(true);
                 self.refresh_mode_model();
                 self.refresh_zone_model();
-                self.brightness_combo.set_selected(self.current_brightness);
+                self.refresh_brightness_model();
                 self.sync_colour_widgets();
                 self.sync_speed_direction_widgets();
-                self.rebuild_power_rows(sender);
+                self.rebuild_power_rows(sender.clone());
+                self.syncing.set(false);
 
                 self.initialised = true;
+
+                if let Some(pending) = self.pending_profile.take() {
+                    sender.input(pending);
+                }
             }
             AuraDeviceCmd::InitFailed(e) => {
                 let _ = sender.output(e);
-                // Keep widget tree visible-but-disabled. No toast — the page-level
-                // component logs discovery failures.
+                self.pending_profile = None;
                 self.initialised = false;
             }
             AuraDeviceCmd::Persisted => {}
@@ -602,6 +712,29 @@ impl AuraDeviceModel {
         self.sync_zone_widget();
     }
 
+    fn refresh_brightness_model(&self) {
+        let labels: Vec<String> = self
+            .supported_brightness_levels
+            .iter()
+            .filter_map(|&lvl| BRIGHTNESS_KEYS.get(lvl as usize))
+            .map(|k| t!(*k).to_string())
+            .collect();
+        let refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
+        self.brightness_combo
+            .set_model(Some(&gtk::StringList::new(&refs)));
+        self.sync_brightness_widget();
+    }
+
+    fn sync_brightness_widget(&self) {
+        if let Some(idx) = self
+            .supported_brightness_levels
+            .iter()
+            .position(|&lvl| lvl == self.current_brightness)
+        {
+            self.brightness_combo.set_selected(idx as u32);
+        }
+    }
+
     fn sync_mode_widget(&self) {
         if let Some(idx) = self
             .supported_modes
@@ -640,16 +773,11 @@ impl AuraDeviceModel {
     }
 
     fn rebuild_power_rows(&mut self, sender: ComponentSender<Self>) {
-        // Clear existing children.
-        for (_, b, a, s, sh) in self.power_switches.drain(..) {
-            // ExpanderRow doesn't expose a child-removal API; widgets stay
-            // attached to the underlying ListBox. In practice rebuild only
-            // happens once at init, so leakage is bounded. Disable old switches
-            // so stale toggles do nothing.
-            for w in [&b, &a, &s, &sh] {
-                w.set_sensitive(false);
-            }
+        self.power_switches.clear();
+        for row in self.power_rows.drain(..) {
+            self.power_expander.remove(&row);
         }
+        let syncing = self.syncing.clone();
         for zone in self.supported_power_zones.clone() {
             let state = self
                 .power_state
@@ -678,7 +806,8 @@ impl AuraDeviceModel {
             let make_switch = |label_key: &str,
                                initial: bool,
                                field: PowerField,
-                               sender: ComponentSender<Self>|
+                               sender: ComponentSender<Self>,
+                               syncing: Rc<Cell<bool>>|
              -> (gtk::Box, gtk::Switch) {
                 let cell = gtk::Box::new(gtk::Orientation::Vertical, 2);
                 cell.set_valign(gtk::Align::Center);
@@ -689,23 +818,42 @@ impl AuraDeviceModel {
                 sw.set_active(initial);
                 sw.set_valign(gtk::Align::Center);
                 sw.connect_active_notify(move |sw| {
-                    sender.input(AuraDeviceMsg::PowerToggle(zone, field, sw.is_active()));
+                    if !syncing.get() {
+                        sender.input(AuraDeviceMsg::PowerToggle(zone, field, sw.is_active()));
+                    }
                 });
                 cell.append(&lbl);
                 cell.append(&sw);
                 (cell, sw)
             };
 
-            let (cb, sw_boot) = make_switch("aura_power_boot", state.boot, PowerField::Boot, sender.clone());
-            let (ca, sw_awake) =
-                make_switch("aura_power_awake", state.awake, PowerField::Awake, sender.clone());
-            let (cs, sw_sleep) =
-                make_switch("aura_power_sleep", state.sleep, PowerField::Sleep, sender.clone());
+            let (cb, sw_boot) = make_switch(
+                "aura_power_boot",
+                state.boot,
+                PowerField::Boot,
+                sender.clone(),
+                syncing.clone(),
+            );
+            let (ca, sw_awake) = make_switch(
+                "aura_power_awake",
+                state.awake,
+                PowerField::Awake,
+                sender.clone(),
+                syncing.clone(),
+            );
+            let (cs, sw_sleep) = make_switch(
+                "aura_power_sleep",
+                state.sleep,
+                PowerField::Sleep,
+                sender.clone(),
+                syncing.clone(),
+            );
             let (csh, sw_shut) = make_switch(
                 "aura_power_shutdown",
                 state.shutdown,
                 PowerField::Shutdown,
                 sender.clone(),
+                syncing.clone(),
             );
 
             hbox.append(&cb);
@@ -714,6 +862,7 @@ impl AuraDeviceModel {
             hbox.append(&csh);
             row.add_suffix(&hbox);
             self.power_expander.add_row(&row);
+            self.power_rows.push(row);
             self.power_switches
                 .push((zone, sw_boot, sw_awake, sw_sleep, sw_shut));
         }
@@ -761,42 +910,56 @@ fn colour_to_rgba(c: Colour) -> RGBA {
 
 fn rgba_to_colour(r: RGBA) -> Colour {
     Colour {
-        r: (r.red() * 255.0) as u8,
-        g: (r.green() * 255.0) as u8,
-        b: (r.blue() * 255.0) as u8,
+        r: (r.red() * 255.0).round().clamp(0.0, 255.0) as u8,
+        g: (r.green() * 255.0).round().clamp(0.0, 255.0) as u8,
+        b: (r.blue() * 255.0).round().clamp(0.0, 255.0) as u8,
     }
 }
 
 async fn fetch_device_state(path: &str, out: relm4::Sender<AuraDeviceCmd>) {
-    let supported_modes = match dbus::get_aura_supported_modes(path).await {
-        Ok(v) => v,
+    let (
+        modes_res,
+        zones_res,
+        brightness_levels_res,
+        power_zones_res,
+        effect_res,
+        brightness_res,
+        all_modes_res,
+        power_state_res,
+    ) = tokio::join!(
+        dbus::get_aura_supported_modes(path),
+        dbus::get_aura_supported_zones(path),
+        dbus::get_aura_supported_brightness(path),
+        dbus::get_aura_supported_power_zones(path),
+        dbus::get_aura_effect(path),
+        dbus::get_aura_brightness(path),
+        dbus::get_aura_all_mode_data(path),
+        dbus::get_aura_led_power(path),
+    );
+
+    let supported_modes = match modes_res {
+        Ok(v) => v.into_iter().map(AuraModeNum::from).collect(),
         Err(e) => {
             out.emit(AuraDeviceCmd::InitFailed(e));
             return;
         }
     };
-    let supported_modes: Vec<AuraModeNum> =
-        supported_modes.into_iter().map(AuraModeNum::from).collect();
 
-    let supported_zones: Vec<AuraZone> = dbus::get_aura_supported_zones(path)
-        .await
+    let supported_zones: Vec<AuraZone> = zones_res
         .unwrap_or_default()
         .into_iter()
         .map(AuraZone::from)
         .collect();
 
-    let supported_brightness = dbus::get_aura_supported_brightness(path)
-        .await
-        .unwrap_or_else(|_| vec![0, 1, 2, 3]);
+    let supported_brightness = brightness_levels_res.unwrap_or_else(|_| vec![0, 1, 2, 3]);
 
-    let supported_power_zones: Vec<PowerZones> = dbus::get_aura_supported_power_zones(path)
-        .await
+    let supported_power_zones: Vec<PowerZones> = power_zones_res
         .unwrap_or_default()
         .into_iter()
         .map(PowerZones::from)
         .collect();
 
-    let current_effect = dbus::get_aura_effect(path).await.unwrap_or(AuraEffect {
+    let current_effect = effect_res.unwrap_or(AuraEffect {
         mode: 0,
         zone: 0,
         colour1: Colour { r: 166, g: 0, b: 0 },
@@ -805,13 +968,9 @@ async fn fetch_device_state(path: &str, out: relm4::Sender<AuraDeviceCmd>) {
         direction: "Right".to_string(),
     });
 
-    let brightness = dbus::get_aura_brightness(path).await.unwrap_or(2);
-
-    let all_modes = dbus::get_aura_all_mode_data(path).await.unwrap_or_default();
-
-    let power_state = dbus::get_aura_led_power(path)
-        .await
-        .unwrap_or(LaptopAuraPower { states: Vec::new() });
+    let brightness = brightness_res.unwrap_or(2);
+    let all_modes = all_modes_res.unwrap_or_default();
+    let power_state = power_state_res.unwrap_or(LaptopAuraPower { states: Vec::new() });
 
     out.emit(AuraDeviceCmd::InitData {
         supported_modes,

@@ -19,6 +19,9 @@ use ksni::menu::StandardItem;
 use ksni::{Icon, MenuItem, Tray};
 use relm4::Sender;
 use rust_i18n::t;
+use std::sync::OnceLock;
+
+static TRAY_ICON_PIXMAP: OnceLock<Vec<Icon>> = OnceLock::new();
 
 pub struct AyuzTray {
     pub app_sender: Sender<AppMsg>,
@@ -34,21 +37,25 @@ impl Tray for AyuzTray {
     }
 
     fn icon_pixmap(&self) -> Vec<Icon> {
-        let png_bytes = include_bytes!("../assets/trayicon.png");
-        let Ok(img) = image::load_from_memory(png_bytes) else {
-            return vec![];
-        };
-        let img = img.into_rgba8();
-        let (width, height) = img.dimensions();
-        let data: Vec<u8> = img
-            .pixels()
-            .flat_map(|p| [p[3], p[0], p[1], p[2]])
-            .collect();
-        vec![Icon {
-            width: width as i32,
-            height: height as i32,
-            data,
-        }]
+        TRAY_ICON_PIXMAP
+            .get_or_init(|| {
+                let png_bytes = include_bytes!("../assets/trayicon.png");
+                let Ok(img) = image::load_from_memory(png_bytes) else {
+                    return vec![];
+                };
+                let img = img.into_rgba8();
+                let (width, height) = img.dimensions();
+                let data: Vec<u8> = img
+                    .pixels()
+                    .flat_map(|p| [p[3], p[0], p[1], p[2]])
+                    .collect();
+                vec![Icon {
+                    width: width as i32,
+                    height: height as i32,
+                    data,
+                }]
+            })
+            .clone()
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {

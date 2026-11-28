@@ -43,7 +43,7 @@ pub enum FnKeyMsg {
 pub enum FnKeyCommandOutput {
     GrubbyChecked(bool),
     Set(bool),
-    Error(String),
+    Error { previous: bool, error: String },
 }
 
 #[relm4::component(pub)]
@@ -115,12 +115,14 @@ impl Component for FnKeyModel {
         row_locked.set_subtitle(&t!("fn_key_locked_subtitle"));
         row_locked.add_prefix(&check_locked);
         row_locked.set_activatable_widget(Some(&check_locked));
+        row_locked.set_sensitive(false);
 
         let row_normal = adw::ActionRow::new();
         row_normal.set_title(&t!("fn_key_normal_title"));
         row_normal.set_subtitle(&t!("fn_key_normal_subtitle"));
         row_normal.add_prefix(&check_normal);
         row_normal.set_activatable_widget(Some(&check_normal));
+        row_normal.set_sensitive(false);
 
         let model = FnKeyModel {
             locked,
@@ -149,6 +151,13 @@ impl Component for FnKeyModel {
     fn update(&mut self, msg: FnKeyMsg, sender: ComponentSender<Self>, _root: &Self::Root) {
         match msg {
             FnKeyMsg::LoadProfile(locked) => {
+                if !self.grubby_available || locked == self.locked {
+                    self.locked = locked;
+                    self.check_locked.set_active(locked);
+                    self.check_normal.set_active(!locked);
+                    return;
+                }
+                let previous = self.locked;
                 self.locked = locked;
                 self.check_locked.set_active(locked);
                 self.check_normal.set_active(!locked);
@@ -172,16 +181,19 @@ impl Component for FnKeyModel {
                             .await;
                             match result {
                                 Ok(()) => out.emit(FnKeyCommandOutput::Set(locked)),
-                                Err(e) => out.emit(FnKeyCommandOutput::Error(e)),
+                                Err(error) => {
+                                    out.emit(FnKeyCommandOutput::Error { previous, error })
+                                }
                             }
                         })
                         .drop_on_shutdown()
                 });
             }
             FnKeyMsg::ToggleLocked(locked) => {
-                if locked == self.locked {
+                if !self.grubby_available || locked == self.locked {
                     return;
                 }
+                let previous = self.locked;
                 self.locked = locked;
 
                 let args_flag = format!(
@@ -205,7 +217,9 @@ impl Component for FnKeyModel {
 
                             match result {
                                 Ok(()) => out.emit(FnKeyCommandOutput::Set(locked)),
-                                Err(e) => out.emit(FnKeyCommandOutput::Error(e)),
+                                Err(error) => {
+                                    out.emit(FnKeyCommandOutput::Error { previous, error })
+                                }
                             }
                         })
                         .drop_on_shutdown()
@@ -235,10 +249,13 @@ impl Component for FnKeyModel {
                 };
                 self.row_hint.set_subtitle(&t!("fn_key_saved", mode = mode));
             }
-            FnKeyCommandOutput::Error(e) => {
+            FnKeyCommandOutput::Error { previous, error } => {
+                self.locked = previous;
+                self.check_locked.set_active(previous);
+                self.check_normal.set_active(!previous);
                 self.row_hint
-                    .set_subtitle(&t!("fn_key_save_error", error = e.clone()));
-                let _ = sender.output(e);
+                    .set_subtitle(&t!("fn_key_save_error", error = error.clone()));
+                let _ = sender.output(error);
             }
         }
     }

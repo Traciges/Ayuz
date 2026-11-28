@@ -38,7 +38,7 @@ pub enum TargetModeMsg {
 pub enum TargetModeCommandOutput {
     ActiveRead(bool),
     ActiveSet(bool),
-    Error(String),
+    Error { previous: bool, error: String },
 }
 
 #[relm4::component(pub)]
@@ -114,9 +114,10 @@ impl Component for TargetModeModel {
     fn update(&mut self, msg: TargetModeMsg, sender: ComponentSender<Self>, _root: &Self::Root) {
         match msg {
             TargetModeMsg::SetActive(active) => {
-                if active == self.active {
+                if !self.kde_available || active == self.active {
                     return;
                 }
+                let previous = self.active;
                 self.active = active;
                 AppConfig::update(|c| c.active_profile_mut().target_mode_active = active);
 
@@ -125,23 +126,28 @@ impl Component for TargetModeModel {
                         .register(async move {
                             match set_kwin_effect(active).await {
                                 Ok(()) => out.emit(TargetModeCommandOutput::ActiveSet(active)),
-                                Err(e) => out.emit(TargetModeCommandOutput::Error(e)),
+                                Err(error) => {
+                                    out.emit(TargetModeCommandOutput::Error { previous, error })
+                                }
                             }
                         })
                         .drop_on_shutdown()
                 });
             }
             TargetModeMsg::LoadProfile(active) => {
-                if !self.kde_available {
+                if !self.kde_available || active == self.active {
                     return;
                 }
+                let previous = self.active;
                 self.active = active;
                 sender.command(move |out, shutdown| {
                     shutdown
                         .register(async move {
                             match set_kwin_effect(active).await {
                                 Ok(()) => out.emit(TargetModeCommandOutput::ActiveSet(active)),
-                                Err(e) => out.emit(TargetModeCommandOutput::Error(e)),
+                                Err(error) => {
+                                    out.emit(TargetModeCommandOutput::Error { previous, error })
+                                }
                             }
                         })
                         .drop_on_shutdown()
@@ -167,8 +173,10 @@ impl Component for TargetModeModel {
                     t!("target_mode_active_set", value = active.to_string())
                 );
             }
-            TargetModeCommandOutput::Error(e) => {
-                let _ = sender.output(e);
+            TargetModeCommandOutput::Error { previous, error } => {
+                self.active = previous;
+                AppConfig::update(|c| c.active_profile_mut().target_mode_active = previous);
+                let _ = sender.output(error);
             }
         }
     }
@@ -216,6 +224,9 @@ fn read_kwin_bool(group: &str, key: &str) -> Option<bool> {
         ])
         .output()
         .ok()?;
+    if !output.status.success() {
+        return None;
+    }
     let s = String::from_utf8_lossy(&output.stdout)
         .trim()
         .to_lowercase();

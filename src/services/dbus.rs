@@ -100,23 +100,31 @@ impl From<u32> for FanProfile {
     }
 }
 
-/// Opens a system D-Bus connection, mapping errors to localised strings.
+static SYSTEM_BUS: tokio::sync::OnceCell<zbus::Connection> =
+    tokio::sync::OnceCell::const_new();
+
+/// Returns a shared handle to the system D-Bus connection, opening it once
+/// and reusing it across all proxies and probes.
 pub(crate) async fn system_bus_connection() -> Result<zbus::Connection, String> {
-    zbus::Connection::system()
-        .await
-        .map_err(|e| t!("error_dbus_connect", error = e.to_string()).to_string())
+    let conn = SYSTEM_BUS
+        .get_or_try_init(|| async {
+            zbus::Connection::system()
+                .await
+                .map_err(|e| t!("error_dbus_connect", error = e.to_string()).to_string())
+        })
+        .await?;
+    Ok(conn.clone())
 }
 
 proxy_singleton!(PLATFORM_PROXY, platform_proxy, PlatformProxy);
 
 /// Returns `true` if the `asusd` D-Bus service is reachable.
 ///
-/// Opens a fresh system bus connection each time to avoid caching a stale result.
-/// Does not initialise the shared [`PLATFORM_PROXY`].
+/// Reuses the shared system bus connection but probes `PlatformProxy` live
+/// without caching `asusd`'s availability in [`PLATFORM_PROXY`].
 pub async fn check_asusd_available() -> bool {
-    let conn = match zbus::Connection::system().await {
-        Ok(c) => c,
-        Err(_) => return false,
+    let Ok(conn) = system_bus_connection().await else {
+        return false;
     };
     if let Ok(proxy) = PlatformProxy::new(&conn).await {
         proxy.platform_profile().await.is_ok()
@@ -824,9 +832,8 @@ pub struct AuraDeviceInfo {
 /// Returns the daemon's running state. Re-uses [`PlatformProxy`] as a probe
 /// so a missing daemon and a daemon-without-Aura can be distinguished.
 pub async fn is_asusd_running() -> bool {
-    let conn = match zbus::Connection::system().await {
-        Ok(c) => c,
-        Err(_) => return false,
+    let Ok(conn) = system_bus_connection().await else {
+        return false;
     };
     matches!(
         PlatformProxy::new(&conn).await,

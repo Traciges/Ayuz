@@ -23,6 +23,19 @@ use rust_i18n::t;
 pub struct VolumeModel {
     volume: f64,
     muted: bool,
+    debounce_task: Option<tokio::task::JoinHandle<()>>,
+    listener_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for VolumeModel {
+    fn drop(&mut self) {
+        if let Some(handle) = self.debounce_task.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.listener_task.take() {
+            handle.abort();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -80,7 +93,7 @@ impl SimpleComponent for VolumeModel {
 
                 add_suffix = &gtk::Label {
                     #[watch]
-                    set_label: &format!("{}%", model.volume as i32),
+                    set_label: &format!("{}%", model.volume.round() as i32),
                     set_width_chars: 5,
                 },
             },
@@ -98,11 +111,13 @@ impl SimpleComponent for VolumeModel {
             sender_clone.input(VolumeMsg::UpdateUi { vol, muted });
         });
 
-        tokio::spawn(start_volume_listener(sender.clone()));
+        let listener_task = tokio::spawn(start_volume_listener(sender.clone()));
 
         let model = VolumeModel {
             volume: 100.0,
             muted: false,
+            debounce_task: None,
+            listener_task: Some(listener_task),
         };
         let widgets = view_output!();
         ComponentParts { model, widgets }
@@ -111,28 +126,26 @@ impl SimpleComponent for VolumeModel {
     fn update(&mut self, msg: VolumeMsg, _sender: ComponentSender<Self>) {
         match msg {
             VolumeMsg::UpdateUi { vol, muted } => {
-                self.volume = vol;
+                self.volume = vol.round();
                 self.muted = muted;
             }
             VolumeMsg::SetVolume(vol) => {
-                if (vol as i32) == (self.volume as i32) {
+                let target = vol.round();
+                if (target as i32) == (self.volume.round() as i32) && !self.muted {
                     return;
                 }
-                self.volume = vol;
+                self.volume = target;
                 self.muted = false;
-                crate::services::config::AppConfig::update(|c| {
-                    c.active_profile_mut().volume = vol;
-                });
-                let _ = tokio::process::Command::new("wpctl")
-                    .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "0"])
-                    .spawn();
-                let _ = tokio::process::Command::new("wpctl")
-                    .args([
-                        "set-volume",
-                        "@DEFAULT_AUDIO_SINK@",
-                        &format!("{}%", vol as i32),
-                    ])
-                    .spawn();
+                if let Some(handle) = self.debounce_task.take() {
+                    handle.abort();
+                }
+                self.debounce_task = Some(tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                    crate::services::config::AppConfig::update(|c| {
+                        c.active_profile_mut().volume = target;
+                    });
+                    apply_volume_seq(target as i32).await;
+                }));
             }
             VolumeMsg::ToggleMute => {
                 self.muted = !self.muted;
@@ -141,24 +154,32 @@ impl SimpleComponent for VolumeModel {
                     .spawn();
             }
             VolumeMsg::LoadProfile(vol) => {
-                if (vol as i32) == (self.volume as i32) {
+                let target = vol.round();
+                if (target as i32) == (self.volume.round() as i32) && !self.muted {
                     return;
                 }
-                self.volume = vol;
+                self.volume = target;
                 self.muted = false;
-                let _ = tokio::process::Command::new("wpctl")
-                    .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "0"])
-                    .spawn();
-                let _ = tokio::process::Command::new("wpctl")
-                    .args([
-                        "set-volume",
-                        "@DEFAULT_AUDIO_SINK@",
-                        &format!("{}%", vol as i32),
-                    ])
-                    .spawn();
+                if let Some(handle) = self.debounce_task.take() {
+                    handle.abort();
+                }
+                self.debounce_task = Some(tokio::spawn(async move {
+                    apply_volume_seq(target as i32).await;
+                }));
             }
         }
     }
+}
+
+async fn apply_volume_seq(percent: i32) {
+    let _ = tokio::process::Command::new("wpctl")
+        .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "0"])
+        .status()
+        .await;
+    let _ = tokio::process::Command::new("wpctl")
+        .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &format!("{percent}%")])
+        .status()
+        .await;
 }
 
 async fn read_current_volume() -> Option<(f64, bool)> {
@@ -172,7 +193,7 @@ async fn read_current_volume() -> Option<(f64, bool)> {
     let vol_str = text.split_whitespace().nth(1)?;
     let val = vol_str.parse::<f64>().ok()?;
     let muted = text.contains("[MUTED]");
-    Some((val * 100.0, muted))
+    Some(((val * 100.0).round(), muted))
 }
 
 async fn start_volume_listener(sender: relm4::ComponentSender<VolumeModel>) {
@@ -182,23 +203,11 @@ async fn start_volume_listener(sender: relm4::ComponentSender<VolumeModel>) {
     use tokio::sync::mpsc;
     use tokio::time::{sleep, Duration};
 
-    let mut child = match Command::new("pactl")
-        .arg("subscribe")
-        .stdout(Stdio::piped())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(_) => return,
-    };
-    let stdout = match child.stdout.take() {
-        Some(s) => s,
-        None => return,
-    };
-
-    // Capacity 1: extra try_send calls during a burst are silently dropped 
+    // Capacity 1: extra try_send calls during a burst are silently dropped
     let (tx, mut rx) = mpsc::channel::<()>(1);
 
-    tokio::spawn(async move {
+    let sender_debounce = sender.clone();
+    let _debounce_guard = tokio::spawn(async move {
         const DEBOUNCE: Duration = Duration::from_millis(250);
         while rx.recv().await.is_some() {
             // Drain any signals that piled up before
@@ -214,15 +223,32 @@ async fn start_volume_listener(sender: relm4::ComponentSender<VolumeModel>) {
                 }
             }
             if let Some((vol, muted)) = read_current_volume().await {
-                sender.input(VolumeMsg::UpdateUi { vol, muted });
+                sender_debounce.input(VolumeMsg::UpdateUi { vol, muted });
             }
         }
     });
 
-    let mut lines = BufReader::new(stdout).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        if line.contains("'change'") && line.contains("sink") {
-            let _ = tx.try_send(());
+    loop {
+        let mut child = match Command::new("pactl")
+            .arg("subscribe")
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let Some(stdout) = child.stdout.take() else {
+            return;
+        };
+
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line.contains("'change'") && line.contains("sink") {
+                let _ = tx.try_send(());
+            }
         }
+        let _ = child.wait().await;
+        sleep(Duration::from_secs(2)).await;
     }
 }

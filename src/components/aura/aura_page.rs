@@ -33,6 +33,8 @@ pub struct AuraPageModel {
     daemon_label: gtk::Label,
     no_devices_label: gtk::Label,
     devices: Vec<(AuraDeviceKind, Controller<AuraDeviceModel>)>,
+    discovered: bool,
+    pending_profile: Option<AuraDeviceMsg>,
 }
 
 #[derive(Debug)]
@@ -50,6 +52,7 @@ pub enum AuraPageMsg {
         speed: String,
         direction: String,
     },
+    DeviceError(String),
 }
 
 #[derive(Debug)]
@@ -115,6 +118,8 @@ impl Component for AuraPageModel {
             daemon_label,
             no_devices_label,
             devices: Vec::new(),
+            discovered: false,
+            pending_profile: None,
         };
 
         sender.command(move |out, shutdown| {
@@ -142,7 +147,7 @@ impl Component for AuraPageModel {
         ComponentParts { model, widgets: () }
     }
 
-    fn update(&mut self, msg: AuraPageMsg, _sender: ComponentSender<Self>, _root: &Self::Root) {
+    fn update(&mut self, msg: AuraPageMsg, sender: ComponentSender<Self>, _root: &Self::Root) {
         match msg {
             AuraPageMsg::LoadProfile {
                 mode,
@@ -157,23 +162,29 @@ impl Component for AuraPageModel {
                 speed,
                 direction,
             } => {
+                let device_msg = AuraDeviceMsg::LoadProfile {
+                    mode,
+                    zone,
+                    brightness,
+                    colour_r,
+                    colour_g,
+                    colour_b,
+                    colour2_r,
+                    colour2_g,
+                    colour2_b,
+                    speed,
+                    direction,
+                };
                 // Apply only to the first keyboard device — profiles target the
                 // primary keyboard, not lightbar / lid / anime devices.
                 if let Some((_, ctrl)) = self.devices.iter().find(|(k, _)| k.is_keyboard()) {
-                    ctrl.sender().emit(AuraDeviceMsg::LoadProfile {
-                        mode,
-                        zone,
-                        brightness,
-                        colour_r,
-                        colour_g,
-                        colour_b,
-                        colour2_r,
-                        colour2_g,
-                        colour2_b,
-                        speed,
-                        direction,
-                    });
+                    ctrl.sender().emit(device_msg);
+                } else if !self.discovered {
+                    self.pending_profile = Some(device_msg);
                 }
+            }
+            AuraPageMsg::DeviceError(e) => {
+                let _ = sender.output(e);
             }
         }
     }
@@ -189,6 +200,7 @@ impl Component for AuraPageModel {
                 daemon_running,
                 devices,
             } => {
+                self.discovered = true;
                 self.daemon_label.set_visible(!daemon_running);
                 self.no_devices_label
                     .set_visible(daemon_running && devices.is_empty());
@@ -200,14 +212,22 @@ impl Component for AuraPageModel {
                     let kind = info.kind;
                     let ctrl = AuraDeviceModel::builder()
                         .launch(info)
-                        .detach();
+                        .forward(sender.input_sender(), AuraPageMsg::DeviceError);
                     let widget = ctrl.widget();
                     widget.set_description(Some(&label));
                     self.container.append(widget);
                     self.devices.push((kind, ctrl));
                 }
+
+                if let Some(pending) = self.pending_profile.take()
+                    && let Some((_, ctrl)) = self.devices.iter().find(|(k, _)| k.is_keyboard())
+                {
+                    ctrl.sender().emit(pending);
+                }
             }
             AuraPageCmd::DiscoveryError(e) => {
+                self.discovered = true;
+                self.pending_profile = None;
                 let _ = sender.output(e);
                 self.daemon_label.set_visible(false);
                 self.no_devices_label.set_visible(true);
@@ -219,10 +239,6 @@ impl Component for AuraPageModel {
 
 fn format_device_subtitle(info: &AuraDeviceInfo) -> String {
     // Last path segment is the most useful identifier in practice.
-    let suffix = info.path.rsplit('/').next().unwrap_or("");
-    match info.kind {
-        AuraDeviceKind::Keyboard | AuraDeviceKind::KeyboardTuf => suffix.to_string(),
-        _ => suffix.to_string(),
-    }
+    info.path.rsplit('/').next().unwrap_or("").to_string()
 }
 

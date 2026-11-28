@@ -58,6 +58,12 @@ pub enum GpuCommandOutput {
     InitModeAndSupported(GfxMode, Vec<GfxMode>),
     /// Confirmation that the mode switch was accepted; carries the requested mode.
     ModeSet(GfxMode),
+    /// Mode switch failed; carries the previous mode to roll back UI state.
+    SetError {
+        previous: GfxMode,
+        persist_rollback: bool,
+        error: String,
+    },
     /// An error message to forward as a toast notification.
     Error(String),
 }
@@ -187,16 +193,25 @@ impl Component for GpuModel {
                     return;
                 }
                 let mode = GfxMode::from(mode_u32);
-                self.current_mode = mode;
-                if let Some(idx) = self.display_modes.iter().position(|&m| m == mode) {
-                    self.combo_row.set_selected(idx as u32);
+                if mode == self.current_mode {
+                    return;
                 }
+                let Some(idx) = self.display_modes.iter().position(|&m| m == mode) else {
+                    return;
+                };
+                let previous = self.current_mode;
+                self.current_mode = mode;
+                self.combo_row.set_selected(idx as u32);
                 sender.command(move |out, shutdown| {
                     shutdown
                         .register(async move {
                             match dbus::set_gpu_mode(mode).await {
                                 Ok(m) => out.emit(GpuCommandOutput::ModeSet(m)),
-                                Err(e) => out.emit(GpuCommandOutput::Error(e)),
+                                Err(error) => out.emit(GpuCommandOutput::SetError {
+                                    previous,
+                                    persist_rollback: false,
+                                    error,
+                                }),
                             }
                         })
                         .drop_on_shutdown()
@@ -209,6 +224,7 @@ impl Component for GpuModel {
                 if mode == self.current_mode {
                     return;
                 }
+                let previous = self.current_mode;
                 self.current_mode = mode;
                 AppConfig::update(|c| c.active_profile_mut().gpu_mode = mode as u32);
 
@@ -217,7 +233,11 @@ impl Component for GpuModel {
                         .register(async move {
                             match dbus::set_gpu_mode(mode).await {
                                 Ok(m) => out.emit(GpuCommandOutput::ModeSet(m)),
-                                Err(e) => out.emit(GpuCommandOutput::Error(e)),
+                                Err(error) => out.emit(GpuCommandOutput::SetError {
+                                    previous,
+                                    persist_rollback: true,
+                                    error,
+                                }),
                             }
                         })
                         .drop_on_shutdown()
@@ -266,6 +286,20 @@ impl Component for GpuModel {
                     "{}",
                     t!("gpu_mode_set", mode = t!(mode.i18n_key()).to_string())
                 );
+            }
+            GpuCommandOutput::SetError {
+                previous,
+                persist_rollback,
+                error,
+            } => {
+                self.current_mode = previous;
+                if let Some(idx) = self.display_modes.iter().position(|&m| m == previous) {
+                    self.combo_row.set_selected(idx as u32);
+                }
+                if persist_rollback {
+                    AppConfig::update(|c| c.active_profile_mut().gpu_mode = previous as u32);
+                }
+                let _ = sender.output(error);
             }
             GpuCommandOutput::Error(e) => {
                 let _ = sender.output(e);

@@ -81,9 +81,7 @@ fn panel_config_dirs() -> Result<Option<Vec<PathBuf>>, String> {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if name.starts_with("com.system76.CosmicPanel.")
-            && !name.starts_with("com.system76.CosmicPanelButton")
-        {
+        if name.starts_with("com.system76.CosmicPanel.") {
             out.push(path);
         }
     }

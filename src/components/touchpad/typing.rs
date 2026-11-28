@@ -103,7 +103,7 @@ impl SimpleComponent for TypingModel {
                 set_subtitle: &t!("typing_delay_subtitle"),
 
                 #[watch]
-                set_sensitive: model.disable_gestures || model.disable_touchpad,
+                set_sensitive: model.watcher_config().any_enabled(),
 
                 add_suffix = &gtk::SpinButton::with_range(DELAY_MIN_S, DELAY_MAX_S, 0.1) {
                     set_valign: gtk::Align::Center,

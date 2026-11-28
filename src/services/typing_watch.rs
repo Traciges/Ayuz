@@ -103,12 +103,13 @@ pub async fn run(mut cfg_rx: watch::Receiver<TypingConfig>) {
     // One reader task per keyboard, all funnelled into a single channel. The
     // payload is irrelevant - only the timing of a keystroke matters.
     let (key_tx, mut key_rx) = mpsc::channel::<()>(64);
+    let mut reader_tasks = Vec::with_capacity(keyboards.len());
     for device in keyboards {
         let Some(mut stream) = open_event_stream(device) else {
             continue;
         };
         let key_tx = key_tx.clone();
-        tokio::spawn(async move {
+        reader_tasks.push(tokio::spawn(async move {
             loop {
                 let event = match stream.next_event().await {
                     Ok(ev) => ev,
@@ -125,7 +126,7 @@ pub async fn run(mut cfg_rx: watch::Receiver<TypingConfig>) {
                     break;
                 }
             }
-        });
+        }));
     }
     drop(key_tx);
 
@@ -186,6 +187,12 @@ pub async fn run(mut cfg_rx: watch::Receiver<TypingConfig>) {
         if stop {
             break;
         }
+    }
+
+    // Abort keyboard reader tasks immediately so /dev/input/event* fds are closed
+    // without waiting for another keystroke.
+    for handle in reader_tasks {
+        handle.abort();
     }
 
     // Shutting down (both options disabled or the app is closing): never leave

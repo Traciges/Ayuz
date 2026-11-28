@@ -143,115 +143,28 @@ impl Component for OledCareModel {
     fn update(&mut self, msg: OledCareMsg, sender: ComponentSender<Self>, _root: &Self::Root) {
         match msg {
             OledCareMsg::TogglePixelRefresh(active) => {
-                if active == self.pixel_refresh_active {
+                if !self.kde_available || active == self.pixel_refresh_active {
                     return;
                 }
                 self.pixel_refresh_active = active;
-
                 AppConfig::update(|c| c.active_profile_mut().oled_care_pixel_refresh = active);
-
-                let idle_time = if active { "300" } else { "600" };
-                sender.command(move |out, shutdown| {
-                    shutdown
-                        .register(async move {
-                            match run_command_blocking(
-                                "kwriteconfig6",
-                                &[
-                                    "--file",
-                                    "powermanagementprofilesrc",
-                                    "--group",
-                                    "AC",
-                                    "--group",
-                                    "DPMSControl",
-                                    "--key",
-                                    "idleTime",
-                                    idle_time,
-                                ],
-                            )
-                            .await
-                            {
-                                Ok(()) => out.emit(OledCareCommandOutput::PixelRefreshSet(active)),
-                                Err(e) => out.emit(OledCareCommandOutput::Error(e)),
-                            }
-                        })
-                        .drop_on_shutdown()
-                });
+                self.apply_pixel_refresh(active, &sender);
             }
             OledCareMsg::TogglePanelAutohide(active) => {
-                if active == self.panel_autohide_active {
+                if !self.panel_ctrl_available || active == self.panel_autohide_active {
                     return;
                 }
                 self.panel_autohide_active = active;
-
                 AppConfig::update(|c| c.active_profile_mut().oled_care_panel_autohide = active);
-
-                if is_kde_desktop() {
-                    let hiding = if active { "autohide" } else { "none" };
-                    let script =
-                        format!("panels().forEach(function(p){{p.hiding='{}';}})", hiding);
-                    sender.command(move |out, shutdown| {
-                        shutdown
-                            .register(async move {
-                                plasmashell_evaluate(
-                                    &script,
-                                    &out,
-                                    OledCareCommandOutput::PanelSet(active),
-                                )
-                                .await;
-                            })
-                            .drop_on_shutdown()
-                    });
-                } else if is_cosmic_desktop() {
-                    sender.command(move |out, shutdown| {
-                        shutdown
-                            .register(async move {
-                                match cosmic_panel::set_autohide_all(active).await {
-                                    Ok(()) => out.emit(OledCareCommandOutput::PanelSet(active)),
-                                    Err(e) => out.emit(OledCareCommandOutput::Error(e)),
-                                }
-                            })
-                            .drop_on_shutdown()
-                    });
-                }
+                self.apply_panel_autohide(active, &sender);
             }
             OledCareMsg::ToggleTransparency(active) => {
-                if active == self.transparency_active {
+                if !self.panel_ctrl_available || active == self.transparency_active {
                     return;
                 }
                 self.transparency_active = active;
-
                 AppConfig::update(|c| c.active_profile_mut().oled_care_transparency = active);
-
-                if is_kde_desktop() {
-                    let opacity = if active { "transparent" } else { "opaque" };
-                    let script =
-                        format!("panels().forEach(function(p){{p.opacity='{}';}})", opacity);
-                    sender.command(move |out, shutdown| {
-                        shutdown
-                            .register(async move {
-                                plasmashell_evaluate(
-                                    &script,
-                                    &out,
-                                    OledCareCommandOutput::TransparencySet(active),
-                                )
-                                .await;
-                            })
-                            .drop_on_shutdown()
-                    });
-                } else if is_cosmic_desktop() {
-                    sender.command(move |out, shutdown| {
-                        shutdown
-                            .register(async move {
-                                match cosmic_panel::set_opacity_all(active).await {
-                                    Ok(()) => {
-                                        out.emit(OledCareCommandOutput::TransparencySet(active))
-                                    }
-                                    Err(e) => out.emit(OledCareCommandOutput::Error(e)),
-                                }
-                            })
-                            .drop_on_shutdown()
-                    });
-                }
+                self.apply_transparency(active, &sender);
             }
             OledCareMsg::LoadProfile {
                 pixel_refresh,
@@ -261,11 +174,18 @@ impl Component for OledCareModel {
                 if !self.panel_ctrl_available {
                     return;
                 }
-                if self.kde_available {
-                    sender.input(OledCareMsg::TogglePixelRefresh(pixel_refresh));
+                if self.kde_available && pixel_refresh != self.pixel_refresh_active {
+                    self.pixel_refresh_active = pixel_refresh;
+                    self.apply_pixel_refresh(pixel_refresh, &sender);
                 }
-                sender.input(OledCareMsg::TogglePanelAutohide(panel_autohide));
-                sender.input(OledCareMsg::ToggleTransparency(transparency));
+                if panel_autohide != self.panel_autohide_active {
+                    self.panel_autohide_active = panel_autohide;
+                    self.apply_panel_autohide(panel_autohide, &sender);
+                }
+                if transparency != self.transparency_active {
+                    self.transparency_active = transparency;
+                    self.apply_transparency(transparency, &sender);
+                }
             }
         }
     }
@@ -292,6 +212,109 @@ impl Component for OledCareModel {
             OledCareCommandOutput::Error(e) => {
                 let _ = sender.output(e);
             }
+        }
+    }
+}
+
+impl OledCareModel {
+    fn apply_pixel_refresh(&self, active: bool, sender: &ComponentSender<Self>) {
+        let idle_time = if active { "300" } else { "600" };
+        sender.command(move |out, shutdown| {
+            shutdown
+                .register(async move {
+                    match run_command_blocking(
+                        "kwriteconfig6",
+                        &[
+                            "--file",
+                            "powermanagementprofilesrc",
+                            "--group",
+                            "AC",
+                            "--group",
+                            "DPMSControl",
+                            "--key",
+                            "idleTime",
+                            idle_time,
+                        ],
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            // Notify PowerDevil best-effort so the updated DPMS timeout takes effect immediately.
+                            let _ = run_qdbus(vec![
+                                "org.kde.Solid.PowerManagement".to_string(),
+                                "/org/kde/Solid/PowerManagement".to_string(),
+                                "org.kde.Solid.PowerManagement.refreshStatus".to_string(),
+                            ])
+                            .await;
+                            out.emit(OledCareCommandOutput::PixelRefreshSet(active));
+                        }
+                        Err(e) => out.emit(OledCareCommandOutput::Error(e)),
+                    }
+                })
+                .drop_on_shutdown()
+        });
+    }
+
+    fn apply_panel_autohide(&self, active: bool, sender: &ComponentSender<Self>) {
+        if self.kde_available {
+            let hiding = if active { "autohide" } else { "none" };
+            let script = format!("panels().forEach(function(p){{p.hiding='{}';}})", hiding);
+            sender.command(move |out, shutdown| {
+                shutdown
+                    .register(async move {
+                        plasmashell_evaluate(
+                            &script,
+                            &out,
+                            OledCareCommandOutput::PanelSet(active),
+                        )
+                        .await;
+                    })
+                    .drop_on_shutdown()
+            });
+        } else if is_cosmic_desktop() {
+            sender.command(move |out, shutdown| {
+                shutdown
+                    .register(async move {
+                        match cosmic_panel::set_autohide_all(active).await {
+                            Ok(()) => out.emit(OledCareCommandOutput::PanelSet(active)),
+                            Err(e) => out.emit(OledCareCommandOutput::Error(e)),
+                        }
+                    })
+                    .drop_on_shutdown()
+            });
+        }
+    }
+
+    fn apply_transparency(&self, active: bool, sender: &ComponentSender<Self>) {
+        if self.kde_available {
+            let opacity = if active { "transparent" } else { "opaque" };
+            let script = format!(
+                "panels().forEach(function(p){{p.opacity='{}';}})",
+                opacity
+            );
+            sender.command(move |out, shutdown| {
+                shutdown
+                    .register(async move {
+                        plasmashell_evaluate(
+                            &script,
+                            &out,
+                            OledCareCommandOutput::TransparencySet(active),
+                        )
+                        .await;
+                    })
+                    .drop_on_shutdown()
+            });
+        } else if is_cosmic_desktop() {
+            sender.command(move |out, shutdown| {
+                shutdown
+                    .register(async move {
+                        match cosmic_panel::set_opacity_all(active).await {
+                            Ok(()) => out.emit(OledCareCommandOutput::TransparencySet(active)),
+                            Err(e) => out.emit(OledCareCommandOutput::Error(e)),
+                        }
+                    })
+                    .drop_on_shutdown()
+            });
         }
     }
 }

@@ -353,8 +353,11 @@ fn is_numlock_on() -> bool {
 /// leave NumLock on, because we cannot know whether the user originally had
 /// it on themselves and an idempotent "always on after Ayuz" is less
 /// surprising than a state we silently restore.
-fn ensure_numlock_on(virt: &mut VirtualDevice) {
-    if !is_numlock_on() {
+async fn ensure_numlock_on(virt: &mut VirtualDevice) {
+    let on = tokio::task::spawn_blocking(is_numlock_on)
+        .await
+        .unwrap_or(false);
+    if !on {
         emit_tap(virt, &[KeyCode::KEY_NUMLOCK]);
     }
 }
@@ -424,8 +427,8 @@ pub async fn run_loop(
 
     // Apply the initial state (LEDs + grab) if we entered Active immediately.
     if active {
-        set_leds(&i2c_path, i2c_addr, true);
-        reconcile_grab(stream.device_mut(), &mut virt, true, &mut grabbed);
+        set_leds(&i2c_path, i2c_addr, true).await;
+        reconcile_grab(stream.device_mut(), &mut virt, true, &mut grabbed).await;
     }
 
     loop {
@@ -438,7 +441,7 @@ pub async fn run_loop(
                 let new_active = *active_rx.borrow();
                 if new_active != active {
                     active = new_active;
-                    set_leds(&i2c_path, i2c_addr, active);
+                    set_leds(&i2c_path, i2c_addr, active).await;
                 }
             }
             ev = stream.next_event() => {
@@ -566,7 +569,7 @@ pub async fn run_loop(
                 active = !active;
                 // The gesture has no other feedback, so light the grid on the
                 // hold itself rather than on release.
-                set_leds(&i2c_path, i2c_addr, active);
+                set_leds(&i2c_path, i2c_addr, active).await;
                 hold = HoldTimer::Idle;
                 // Suppress the cell emit that would otherwise fire on the
                 // upcoming BTN_TOUCH=0: the corner hold has consumed this touch.
@@ -578,7 +581,7 @@ pub async fn run_loop(
         // The grab half of the flip lands here, not inline: it may only
         // happen between touches - see `reconcile_grab`.
         if !touch_down && !frame_open {
-            reconcile_grab(stream.device_mut(), &mut virt, active, &mut grabbed);
+            reconcile_grab(stream.device_mut(), &mut virt, active, &mut grabbed).await;
         }
     }
 
@@ -590,7 +593,7 @@ pub async fn run_loop(
         }
     }
     if active {
-        set_leds(&i2c_path, i2c_addr, false);
+        set_leds(&i2c_path, i2c_addr, false).await;
     }
 }
 
@@ -604,7 +607,7 @@ pub async fn run_loop(
 /// NumberPad on sits in its right-edge palm zone, keeps it as a palm forever.
 /// Later single-finger touches reuse that slot and are written off as the
 /// same palm, killing pointing until the device is recreated at reboot.
-fn reconcile_grab(
+async fn reconcile_grab(
     device: &mut Device,
     virt: &mut VirtualDevice,
     desired: bool,
@@ -614,13 +617,17 @@ fn reconcile_grab(
         return;
     }
     let result = if desired { device.grab() } else { device.ungrab() };
-    if let Err(e) = result {
-        tracing::warn!("NumberPad: evdev grab({}) failed: {}", desired, e);
+    match result {
+        Ok(()) => {
+            *grabbed = desired;
+            if desired {
+                ensure_numlock_on(virt).await;
+            }
+        }
+        Err(e) => {
+            tracing::warn!("NumberPad: evdev grab({}) failed: {}", desired, e);
+        }
     }
-    if desired {
-        ensure_numlock_on(virt);
-    }
-    *grabbed = desired;
 }
 
 /// Drives the NumberPad LEDs. The controller wants an unlock packet before it
@@ -629,17 +636,21 @@ fn reconcile_grab(
 ///
 /// Separate from the grab above because the two are applied at different
 /// moments: the LEDs follow the user's toggle immediately.
-fn set_leds(i2c_path: &Path, i2c_addr: u16, on: bool) {
-    if on {
-        if let Err(e) = i2c_send(i2c_path, i2c_addr, STATE_UNLOCK) {
-            tracing::warn!("NumberPad: i2c unlock failed: {}", e);
+async fn set_leds(i2c_path: &Path, i2c_addr: u16, on: bool) {
+    let path = i2c_path.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || {
+        if on {
+            if let Err(e) = i2c_send(&path, i2c_addr, STATE_UNLOCK) {
+                tracing::warn!("NumberPad: i2c unlock failed: {}", e);
+            }
+            if let Err(e) = i2c_send(&path, i2c_addr, STATE_ENABLE) {
+                tracing::warn!("NumberPad: i2c enable failed: {}", e);
+            }
+        } else if let Err(e) = i2c_send(&path, i2c_addr, STATE_DISABLE) {
+            tracing::warn!("NumberPad: i2c disable failed: {}", e);
         }
-        if let Err(e) = i2c_send(i2c_path, i2c_addr, STATE_ENABLE) {
-            tracing::warn!("NumberPad: i2c enable failed: {}", e);
-        }
-    } else if let Err(e) = i2c_send(i2c_path, i2c_addr, STATE_DISABLE) {
-        tracing::warn!("NumberPad: i2c disable failed: {}", e);
-    }
+    })
+    .await;
 }
 
 /// Emits a press-then-release sequence for `keys` through the virtual device.

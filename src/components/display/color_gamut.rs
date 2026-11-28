@@ -111,24 +111,27 @@ impl Component for ColorGamutModel {
         let native = t!("color_gamut_option_native");
         let gamut_list = gtk::StringList::new(&[&native, "sRGB", "DCI-P3", "Display P3"]);
 
+        let kde_available = is_kde_desktop();
         let model = ColorGamutModel {
             color_gamut_index: config.active_profile().color_profile_index,
             icm_base_path: None,
-            kde_available: is_kde_desktop(),
+            kde_available,
         };
 
         let widgets = view_output!();
 
-        sender.command(|out, shutdown| {
-            shutdown
-                .register(async move {
-                    match setup_icm_profiles().await {
-                        Ok(path) => out.emit(ColorGamutCommandOutput::IcmReady(path)),
-                        Err(e) => out.emit(ColorGamutCommandOutput::Error(e)),
-                    }
-                })
-                .drop_on_shutdown()
-        });
+        if kde_available {
+            sender.command(|out, shutdown| {
+                shutdown
+                    .register(async move {
+                        match setup_icm_profiles().await {
+                            Ok(path) => out.emit(ColorGamutCommandOutput::IcmReady(path)),
+                            Err(e) => out.emit(ColorGamutCommandOutput::Error(e)),
+                        }
+                    })
+                    .drop_on_shutdown()
+            });
+        }
 
         ComponentParts { model, widgets }
     }
@@ -136,7 +139,7 @@ impl Component for ColorGamutModel {
     fn update(&mut self, msg: ColorGamutMsg, sender: ComponentSender<Self>, _root: &Self::Root) {
         match msg {
             ColorGamutMsg::ChangeColorGamut(index) => {
-                if index == self.color_gamut_index {
+                if !self.kde_available || index == self.color_gamut_index {
                     return;
                 }
                 self.color_gamut_index = index;
@@ -149,7 +152,7 @@ impl Component for ColorGamutModel {
                 }
             }
             ColorGamutMsg::LoadProfile(index) => {
-                if !self.kde_available {
+                if !self.kde_available || index == self.color_gamut_index {
                     return;
                 }
                 self.color_gamut_index = index;

@@ -40,8 +40,10 @@ pub enum GesturesMsg {
 
 #[derive(Debug)]
 pub enum GesturesCommandOutput {
-    BrightnessctlChecked(bool),
-    PlayerctlChecked(bool),
+    DepsChecked {
+        brightnessctl: bool,
+        playerctl: bool,
+    },
 }
 
 const GESTURE_IMG: &[u8] = include_bytes!("../../../assets/img/gesture.png");
@@ -119,14 +121,9 @@ impl Component for GesturesModel {
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
         let active = AppConfig::load().active_profile().input_gestures_active;
-        let loop_tx = if active {
-            Some(start_gesture_loop())
-        } else {
-            None
-        };
         let model = GesturesModel {
             active,
-            loop_tx,
+            loop_tx: None,
             brightnessctl_available: false,
             playerctl_available: false,
         };
@@ -135,17 +132,14 @@ impl Component for GesturesModel {
         sender.command(|out, shutdown| {
             shutdown
                 .register(async move {
-                    let ok = crate::services::commands::which_exists("brightnessctl").await;
-                    out.send(GesturesCommandOutput::BrightnessctlChecked(ok)).ok();
-                })
-                .drop_on_shutdown()
-        });
-
-        sender.command(|out, shutdown| {
-            shutdown
-                .register(async move {
-                    let ok = crate::services::commands::which_exists("playerctl").await;
-                    out.send(GesturesCommandOutput::PlayerctlChecked(ok)).ok();
+                    let (brightnessctl, playerctl) = tokio::join!(
+                        crate::services::commands::which_exists("brightnessctl"),
+                        crate::services::commands::which_exists("playerctl"),
+                    );
+                    out.emit(GesturesCommandOutput::DepsChecked {
+                        brightnessctl,
+                        playerctl,
+                    });
                 })
                 .drop_on_shutdown()
         });
@@ -161,25 +155,19 @@ impl Component for GesturesModel {
     fn update(&mut self, msg: GesturesMsg, _sender: ComponentSender<Self>, _root: &Self::Root) {
         match msg {
             GesturesMsg::ToggleGestures(active) => {
-                if active == self.active {
+                if !self.deps_available() || active == self.active {
                     return;
                 }
                 self.active = active;
                 AppConfig::update(|c| c.active_profile_mut().input_gestures_active = active);
-
-                if active {
-                    self.loop_tx = Some(start_gesture_loop());
-                } else {
-                    self.loop_tx = None;
-                }
+                self.sync_loop();
             }
             GesturesMsg::LoadProfile(active) => {
-                self.active = active;
-                if active {
-                    self.loop_tx = Some(start_gesture_loop());
-                } else {
-                    self.loop_tx = None;
+                if active == self.active {
+                    return;
                 }
+                self.active = active;
+                self.sync_loop();
             }
         }
     }
@@ -191,8 +179,30 @@ impl Component for GesturesModel {
         _root: &Self::Root,
     ) {
         match msg {
-            GesturesCommandOutput::BrightnessctlChecked(ok) => self.brightnessctl_available = ok,
-            GesturesCommandOutput::PlayerctlChecked(ok) => self.playerctl_available = ok,
+            GesturesCommandOutput::DepsChecked {
+                brightnessctl,
+                playerctl,
+            } => {
+                self.brightnessctl_available = brightnessctl;
+                self.playerctl_available = playerctl;
+                self.sync_loop();
+            }
+        }
+    }
+}
+
+impl GesturesModel {
+    fn deps_available(&self) -> bool {
+        self.brightnessctl_available && self.playerctl_available
+    }
+
+    fn sync_loop(&mut self) {
+        if self.active && self.deps_available() {
+            if self.loop_tx.is_none() {
+                self.loop_tx = Some(start_gesture_loop());
+            }
+        } else {
+            self.loop_tx = None;
         }
     }
 }

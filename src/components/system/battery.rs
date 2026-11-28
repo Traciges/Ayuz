@@ -41,6 +41,14 @@ pub struct BatteryModel {
     timer_cancel: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
+impl Drop for BatteryModel {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.timer_cancel.take() {
+            let _ = cancel.send(());
+        }
+    }
+}
+
 /// Input messages for the battery component.
 #[derive(Debug)]
 pub enum BatteryMsg {
@@ -61,6 +69,18 @@ pub enum BatteryCommandOutput {
     AsusdChecked(bool),
     /// Confirmation that the charge limit was successfully written.
     ChargeLimitSet(u8),
+    /// Charge limit write failed; carries previous toggle states for rollback.
+    ChargeLimitError {
+        previous_maintenance: bool,
+        previous_full_charge: bool,
+        error: String,
+    },
+    /// Deep-sleep write failed; carries previous state for rollback.
+    DeepSleepError {
+        previous: bool,
+        persist_rollback: bool,
+        error: String,
+    },
     /// An error message to forward as a toast notification.
     Error(String),
     /// Fired after the 24-hour full-charge timer expires, triggering a revert to 80%.
@@ -204,9 +224,11 @@ impl Component for BatteryModel {
     fn update(&mut self, msg: BatteryMsg, sender: ComponentSender<Self>, _root: &Self::Root) {
         match msg {
             BatteryMsg::ToggleMaintenanceMode(active) => {
-                if active == self.maintenance_mode_active {
+                if !self.asusd_available || active == self.maintenance_mode_active {
                     return;
                 }
+                let previous_maintenance = self.maintenance_mode_active;
+                let previous_full_charge = self.full_charge_active;
                 self.maintenance_mode_active = active;
 
                 if !active {
@@ -214,18 +236,32 @@ impl Component for BatteryModel {
                     if let Some(cancel) = self.timer_cancel.take() {
                         let _ = cancel.send(());
                     }
-                    sender.command(|out, shutdown| {
+                    sender.command(move |out, shutdown| {
                         shutdown
                             .register(async move {
-                                emit_limit_result(&out, 100).await;
+                                match dbus::set_charge_limit(100).await {
+                                    Ok(val) => out.emit(BatteryCommandOutput::ChargeLimitSet(val)),
+                                    Err(error) => out.emit(BatteryCommandOutput::ChargeLimitError {
+                                        previous_maintenance,
+                                        previous_full_charge,
+                                        error,
+                                    }),
+                                }
                             })
                             .drop_on_shutdown()
                     });
                 } else {
-                    sender.command(|out, shutdown| {
+                    sender.command(move |out, shutdown| {
                         shutdown
                             .register(async move {
-                                emit_limit_result(&out, 80).await;
+                                match dbus::set_charge_limit(80).await {
+                                    Ok(val) => out.emit(BatteryCommandOutput::ChargeLimitSet(val)),
+                                    Err(error) => out.emit(BatteryCommandOutput::ChargeLimitError {
+                                        previous_maintenance,
+                                        previous_full_charge,
+                                        error,
+                                    }),
+                                }
                             })
                             .drop_on_shutdown()
                     });
@@ -240,6 +276,7 @@ impl Component for BatteryModel {
                     return;
                 }
 
+                let previous = self.deep_sleep_active;
                 self.deep_sleep_active = active;
                 AppConfig::update(|c| c.active_profile_mut().battery_deep_sleep_active = active);
 
@@ -249,7 +286,11 @@ impl Component for BatteryModel {
                             let value = if active { "deep" } else { "s2idle" };
                             match pkexec_write_sysfs(SYS_MEM_SLEEP, value).await {
                                 Ok(()) => out.emit(BatteryCommandOutput::DeepSleepSet(active)),
-                                Err(e) => out.emit(BatteryCommandOutput::Error(e)),
+                                Err(error) => out.emit(BatteryCommandOutput::DeepSleepError {
+                                    previous,
+                                    persist_rollback: true,
+                                    error,
+                                }),
                             }
                         })
                         .drop_on_shutdown()
@@ -259,6 +300,7 @@ impl Component for BatteryModel {
                 if self.deep_sleep_active == active || !self.deep_sleep_supported {
                     return;
                 }
+                let previous = self.deep_sleep_active;
                 self.deep_sleep_active = active;
                 sender.command(move |out, shutdown| {
                     shutdown
@@ -266,16 +308,22 @@ impl Component for BatteryModel {
                             let value = if active { "deep" } else { "s2idle" };
                             match pkexec_write_sysfs(SYS_MEM_SLEEP, value).await {
                                 Ok(()) => out.emit(BatteryCommandOutput::DeepSleepSet(active)),
-                                Err(e) => out.emit(BatteryCommandOutput::Error(e)),
+                                Err(error) => out.emit(BatteryCommandOutput::DeepSleepError {
+                                    previous,
+                                    persist_rollback: false,
+                                    error,
+                                }),
                             }
                         })
                         .drop_on_shutdown()
                 });
             }
             BatteryMsg::ToggleFullCharge(active) => {
-                if active == self.full_charge_active {
+                if !self.asusd_available || active == self.full_charge_active {
                     return;
                 }
+                let previous_maintenance = self.maintenance_mode_active;
+                let previous_full_charge = self.full_charge_active;
                 self.full_charge_active = active;
 
                 if let Some(cancel) = self.timer_cancel.take() {
@@ -286,10 +334,20 @@ impl Component for BatteryModel {
                     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
                     self.timer_cancel = Some(tx);
 
-                    sender.command(|out, shutdown| {
+                    sender.command(move |out, shutdown| {
                         shutdown
                             .register(async move {
-                                emit_limit_result(&out, 100).await;
+                                match dbus::set_charge_limit(100).await {
+                                    Ok(val) => out.emit(BatteryCommandOutput::ChargeLimitSet(val)),
+                                    Err(error) => {
+                                        out.emit(BatteryCommandOutput::ChargeLimitError {
+                                            previous_maintenance,
+                                            previous_full_charge,
+                                            error,
+                                        });
+                                        return;
+                                    }
+                                }
 
                                 tokio::select! {
                                     _ = tokio::time::sleep(std::time::Duration::from_secs(24 * 60 * 60)) => {
@@ -301,10 +359,17 @@ impl Component for BatteryModel {
                             .drop_on_shutdown()
                     });
                 } else {
-                    sender.command(|out, shutdown| {
+                    sender.command(move |out, shutdown| {
                         shutdown
                             .register(async move {
-                                emit_limit_result(&out, 80).await;
+                                match dbus::set_charge_limit(80).await {
+                                    Ok(val) => out.emit(BatteryCommandOutput::ChargeLimitSet(val)),
+                                    Err(error) => out.emit(BatteryCommandOutput::ChargeLimitError {
+                                        previous_maintenance,
+                                        previous_full_charge,
+                                        error,
+                                    }),
+                                }
                             })
                             .drop_on_shutdown()
                     });
@@ -350,6 +415,33 @@ impl Component for BatteryModel {
                     "{}",
                     t!("battery_charge_limit_set", value = val.to_string())
                 );
+            }
+            BatteryCommandOutput::ChargeLimitError {
+                previous_maintenance,
+                previous_full_charge,
+                error,
+            } => {
+                self.maintenance_mode_active = previous_maintenance;
+                self.full_charge_active = previous_full_charge;
+                if !previous_full_charge
+                    && let Some(cancel) = self.timer_cancel.take()
+                {
+                    let _ = cancel.send(());
+                }
+                let _ = sender.output(error);
+            }
+            BatteryCommandOutput::DeepSleepError {
+                previous,
+                persist_rollback,
+                error,
+            } => {
+                self.deep_sleep_active = previous;
+                if persist_rollback {
+                    AppConfig::update(|c| {
+                        c.active_profile_mut().battery_deep_sleep_active = previous
+                    });
+                }
+                let _ = sender.output(error);
             }
             BatteryCommandOutput::Error(e) => {
                 let _ = sender.output(e);

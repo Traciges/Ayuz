@@ -48,6 +48,8 @@ fn build() -> OsdState {
     let window = gtk::Window::new();
     window.set_decorated(false);
     window.set_resizable(false);
+    window.set_focusable(false);
+    window.set_can_target(false);
     window.add_css_class("fan-osd");
 
     if gtk4_layer_shell::is_supported() {
@@ -106,7 +108,9 @@ pub fn show(profile: FanProfile, enabled: bool) {
         state.label.set_label(&profile_label(profile));
         state.window.set_opacity(1.0);
         state.window.set_visible(true);
-        state.window.present();
+        if gtk4_layer_shell::is_supported() {
+            state.window.present();
+        }
 
         if let Some(id) = state.timeout.take() {
             id.remove();

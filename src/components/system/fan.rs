@@ -35,6 +35,20 @@ fn next_profile(current: FanProfile) -> FanProfile {
     }
 }
 
+/// Returns `true` when two fan profiles represent the same UI option
+/// (`Quiet` and `LowPower` share the Quiet radio button on TUF laptops).
+fn profiles_equivalent(a: FanProfile, b: FanProfile) -> bool {
+    matches!(
+        (a, b),
+        (FanProfile::Balanced, FanProfile::Balanced)
+            | (FanProfile::Performance, FanProfile::Performance)
+            | (
+                FanProfile::Quiet | FanProfile::LowPower,
+                FanProfile::Quiet | FanProfile::LowPower
+            )
+    )
+}
+
 /// State for the fan profile settings component.
 pub struct FanModel {
     /// Whether the `asusd` daemon is reachable; disables all controls when `false`.
@@ -66,6 +80,12 @@ pub enum FanCommandOutput {
     InitialProfile(FanProfile),
     /// Confirmation that the profile was successfully applied.
     ProfileSet(FanProfile),
+    /// Setting the profile failed; carries the previous profile for rollback.
+    SetError {
+        previous: FanProfile,
+        persist_rollback: bool,
+        error: String,
+    },
     /// An error message to forward as a toast notification.
     Error(String),
 }
@@ -172,11 +192,12 @@ impl Component for FanModel {
                     }
 
                     match dbus::get_fan_profile().await {
-                        Ok(current) if current == saved_profile => {
+                        Ok(current) if profiles_equivalent(current, saved_profile) => {
                             out.emit(FanCommandOutput::InitialProfile(current));
                         }
                         Ok(_) => match dbus::set_fan_profile(saved_profile).await {
-                            Ok(p) => out.emit(FanCommandOutput::ProfileSet(p)),
+                            // Use InitialProfile on startup sync so the OSD does not flash on launch.
+                            Ok(p) => out.emit(FanCommandOutput::InitialProfile(p)),
                             Err(e) => out.emit(FanCommandOutput::Error(e)),
                         },
                         Err(e) => out.emit(FanCommandOutput::Error(e)),
@@ -191,9 +212,10 @@ impl Component for FanModel {
     fn update(&mut self, msg: FanMsg, sender: ComponentSender<Self>, _root: &Self::Root) {
         match msg {
             FanMsg::ChangeProfile(profile) => {
-                if profile == self.current_profile {
+                if !self.asusd_available || profiles_equivalent(profile, self.current_profile) {
                     return;
                 }
+                let previous = self.current_profile;
                 self.current_profile = profile;
                 AppConfig::update(|c| c.active_profile_mut().fan_profile = profile as u32);
 
@@ -202,7 +224,11 @@ impl Component for FanModel {
                         .register(async move {
                             match dbus::set_fan_profile(profile).await {
                                 Ok(p) => out.emit(FanCommandOutput::ProfileSet(p)),
-                                Err(e) => out.emit(FanCommandOutput::Error(e)),
+                                Err(error) => out.emit(FanCommandOutput::SetError {
+                                    previous,
+                                    persist_rollback: true,
+                                    error,
+                                }),
                             }
                         })
                         .drop_on_shutdown()
@@ -212,42 +238,46 @@ impl Component for FanModel {
                 if !self.asusd_available {
                     return;
                 }
+                let previous = self.current_profile;
                 let target = next_profile(self.current_profile);
                 self.current_profile = target;
                 AppConfig::update(|c| c.active_profile_mut().fan_profile = target as u32);
 
-                self.check_performance.set_active(target == FanProfile::Performance);
-                self.check_balanced.set_active(target == FanProfile::Balanced);
-                self.check_quiet
-                    .set_active(target == FanProfile::Quiet || target == FanProfile::LowPower);
+                self.sync_radio_buttons(target);
 
                 sender.command(move |out, shutdown| {
                     shutdown
                         .register(async move {
                             match dbus::set_fan_profile(target).await {
                                 Ok(p) => out.emit(FanCommandOutput::ProfileSet(p)),
-                                Err(e) => out.emit(FanCommandOutput::Error(e)),
+                                Err(error) => out.emit(FanCommandOutput::SetError {
+                                    previous,
+                                    persist_rollback: true,
+                                    error,
+                                }),
                             }
                         })
                         .drop_on_shutdown()
                 });
             }
             FanMsg::LoadProfile(profile) => {
-                if !self.asusd_available {
+                if !self.asusd_available || profiles_equivalent(profile, self.current_profile) {
                     return;
                 }
+                let previous = self.current_profile;
                 self.current_profile = profile;
-                self.check_performance.set_active(profile == FanProfile::Performance);
-                self.check_balanced.set_active(profile == FanProfile::Balanced);
-                self.check_quiet
-                    .set_active(profile == FanProfile::Quiet || profile == FanProfile::LowPower);
+                self.sync_radio_buttons(profile);
 
                 sender.command(move |out, shutdown| {
                     shutdown
                         .register(async move {
                             match dbus::set_fan_profile(profile).await {
                                 Ok(p) => out.emit(FanCommandOutput::ProfileSet(p)),
-                                Err(e) => out.emit(FanCommandOutput::Error(e)),
+                                Err(error) => out.emit(FanCommandOutput::SetError {
+                                    previous,
+                                    persist_rollback: false,
+                                    error,
+                                }),
                             }
                         })
                         .drop_on_shutdown()
@@ -268,10 +298,7 @@ impl Component for FanModel {
             }
             FanCommandOutput::InitialProfile(profile) => {
                 self.current_profile = profile;
-                self.check_performance.set_active(profile == FanProfile::Performance);
-                self.check_balanced.set_active(profile == FanProfile::Balanced);
-                self.check_quiet
-                    .set_active(profile == FanProfile::Quiet || profile == FanProfile::LowPower);
+                self.sync_radio_buttons(profile);
             }
             FanCommandOutput::ProfileSet(profile) => {
                 let name = match profile {
@@ -284,9 +311,32 @@ impl Component for FanModel {
                 self.current_profile = profile;
                 fan_osd::show(profile, AppConfig::load().fan_osd_enabled);
             }
+            FanCommandOutput::SetError {
+                previous,
+                persist_rollback,
+                error,
+            } => {
+                self.current_profile = previous;
+                self.sync_radio_buttons(previous);
+                if persist_rollback {
+                    AppConfig::update(|c| c.active_profile_mut().fan_profile = previous as u32);
+                }
+                let _ = sender.output(error);
+            }
             FanCommandOutput::Error(e) => {
                 let _ = sender.output(e);
             }
         }
+    }
+}
+
+impl FanModel {
+    fn sync_radio_buttons(&self, profile: FanProfile) {
+        self.check_performance
+            .set_active(profile == FanProfile::Performance);
+        self.check_balanced
+            .set_active(profile == FanProfile::Balanced);
+        self.check_quiet
+            .set_active(profile == FanProfile::Quiet || profile == FanProfile::LowPower);
     }
 }

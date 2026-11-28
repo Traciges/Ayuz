@@ -33,11 +33,26 @@ pub trait BrightnessControl {
     fn brightness_changed(&self, brightness: i32) -> zbus::Result<()>;
 }
 
+static SESSION_BUS: tokio::sync::OnceCell<zbus::Connection> =
+    tokio::sync::OnceCell::const_new();
+
+/// Returns a shared handle to the session D-Bus connection.
+pub(crate) async fn session_bus_connection() -> Result<zbus::Connection, String> {
+    let conn = SESSION_BUS
+        .get_or_try_init(|| async {
+            zbus::Connection::session()
+                .await
+                .map_err(|e| e.to_string())
+        })
+        .await?;
+    Ok(conn.clone())
+}
+
 /// Adjust the screen brightness by `delta_percent` (signed, e.g. +5 / -5) via KDE PowerDevil.
 /// Returns Err if D-Bus is unreachable / PowerDevil is missing; callers should fall back to
 /// brightnessctl.
 pub async fn adjust_brightness_relative(delta_percent: i32) -> Result<(), String> {
-    let conn = zbus::Connection::session().await.map_err(|e| e.to_string())?;
+    let conn = session_bus_connection().await?;
     let proxy = BrightnessControlProxy::new(&conn)
         .await
         .map_err(|e| e.to_string())?;

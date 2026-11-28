@@ -22,8 +22,18 @@ use relm4::prelude::*;
 use rust_i18n::t;
 use tokio::sync::watch;
 
-use crate::services::commands::run_command_blocking;
 use crate::services::config::AppConfig;
+use crate::services::dbus::system_bus_connection;
+
+#[zbus::proxy(
+    interface = "org.freedesktop.UPower.KbdBacklight",
+    default_service = "org.freedesktop.UPower",
+    default_path = "/org/freedesktop/UPower/KbdBacklight"
+)]
+trait UPowerKbdBacklight {
+    #[zbus(name = "SetBrightness")]
+    fn set_brightness(&self, value: i32) -> zbus::Result<()>;
+}
 
 #[zbus::proxy(
     interface = "net.hadess.SensorProxy",
@@ -72,8 +82,21 @@ pub struct AutoBacklightModel {
     dim_threshold: f64,
     /// Sender to shut down the running sensor loop (send `false` to stop).
     loop_tx: Option<watch::Sender<bool>>,
+    /// Debounce timer for SpinButton threshold edits so rapid clicks don't thrash D-Bus & swayidle.
+    threshold_debounce: Option<tokio::task::JoinHandle<()>>,
     /// Last reported ambient light level, displayed in the UI while the loop is active.
     current_lux: Option<f64>,
+}
+
+impl Drop for AutoBacklightModel {
+    fn drop(&mut self) {
+        if let Some(tx) = self.loop_tx.take() {
+            let _ = tx.send(false);
+        }
+        if let Some(handle) = self.threshold_debounce.take() {
+            handle.abort();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -95,6 +118,7 @@ pub enum AutoBacklightCommandOutput {
     SensorChecked(bool),
     Error(String),
     LuxUpdated(f64),
+    ApplyThresholds,
 }
 
 /// Messages forwarded to the parent component.
@@ -228,6 +252,7 @@ impl Component for AutoBacklightModel {
             brighten_threshold: profile.kbd_brighten_threshold,
             dim_threshold: profile.kbd_dim_threshold,
             loop_tx: None,
+            threshold_debounce: None,
             current_lux: None,
         };
 
@@ -248,31 +273,37 @@ impl Component for AutoBacklightModel {
     fn update(&mut self, msg: AutoBacklightMsg, sender: ComponentSender<Self>, _root: &Self::Root) {
         match msg {
             AutoBacklightMsg::ToggleAutoBrighten(active) => {
+                if active == self.auto_brighten {
+                    return;
+                }
                 self.auto_brighten = active;
                 AppConfig::update(|c| c.active_profile_mut().kbd_brighten_active = active);
-                self.update_sensor_loop(sender.clone());
+                if self.sensor_available {
+                    self.update_sensor_loop(sender.clone());
+                }
                 let _ = sender.output(AutoBacklightOutput::AmbientChanged);
             }
             AutoBacklightMsg::ToggleAutoDim(active) => {
+                if active == self.auto_dim {
+                    return;
+                }
                 self.auto_dim = active;
                 AppConfig::update(|c| c.active_profile_mut().kbd_dim_active = active);
-                self.update_sensor_loop(sender.clone());
+                if self.sensor_available {
+                    self.update_sensor_loop(sender.clone());
+                }
                 let _ = sender.output(AutoBacklightOutput::AmbientChanged);
             }
             AutoBacklightMsg::BrightenThresholdChanged(value) => {
                 if (value - self.brighten_threshold).abs() > f64::EPSILON {
                     self.brighten_threshold = value;
-                    AppConfig::update(|c| c.active_profile_mut().kbd_brighten_threshold = value);
-                    self.update_sensor_loop(sender.clone());
-                    let _ = sender.output(AutoBacklightOutput::AmbientChanged);
+                    self.schedule_threshold_apply(&sender);
                 }
             }
             AutoBacklightMsg::DimThresholdChanged(value) => {
                 if (value - self.dim_threshold).abs() > f64::EPSILON {
                     self.dim_threshold = value;
-                    AppConfig::update(|c| c.active_profile_mut().kbd_dim_threshold = value);
-                    self.update_sensor_loop(sender.clone());
-                    let _ = sender.output(AutoBacklightOutput::AmbientChanged);
+                    self.schedule_threshold_apply(&sender);
                 }
             }
             AutoBacklightMsg::LoadProfile {
@@ -281,6 +312,9 @@ impl Component for AutoBacklightModel {
                 brighten_threshold,
                 dim_threshold,
             } => {
+                if let Some(handle) = self.threshold_debounce.take() {
+                    handle.abort();
+                }
                 self.auto_brighten = brighten;
                 self.auto_dim = dim;
                 self.brighten_threshold = brighten_threshold;
@@ -317,11 +351,36 @@ impl Component for AutoBacklightModel {
             AutoBacklightCommandOutput::LuxUpdated(lux) => {
                 self.current_lux = Some(lux);
             }
+            AutoBacklightCommandOutput::ApplyThresholds => {
+                self.threshold_debounce = None;
+                let brighten_threshold = self.brighten_threshold;
+                let dim_threshold = self.dim_threshold;
+                AppConfig::update(|c| {
+                    let p = c.active_profile_mut();
+                    p.kbd_brighten_threshold = brighten_threshold;
+                    p.kbd_dim_threshold = dim_threshold;
+                });
+                if self.sensor_available {
+                    self.update_sensor_loop(sender.clone());
+                }
+                let _ = sender.output(AutoBacklightOutput::AmbientChanged);
+            }
         }
     }
 }
 
 impl AutoBacklightModel {
+    fn schedule_threshold_apply(&mut self, sender: &ComponentSender<Self>) {
+        if let Some(handle) = self.threshold_debounce.take() {
+            handle.abort();
+        }
+        let out = sender.command_sender().clone();
+        self.threshold_debounce = Some(tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            out.emit(AutoBacklightCommandOutput::ApplyThresholds);
+        }));
+    }
+
     fn update_sensor_loop(&mut self, sender: ComponentSender<Self>) {
         let active = self.auto_brighten || self.auto_dim;
 
@@ -347,7 +406,7 @@ impl AutoBacklightModel {
 
 /// Returns `true` if the `iio-sensor-proxy` D-Bus service is reachable and reports an ambient light sensor.
 async fn is_sensor_available() -> bool {
-    let conn = match zbus::Connection::system().await {
+    let conn = match system_bus_connection().await {
         Ok(c) => c,
         Err(_) => return false,
     };
@@ -355,7 +414,7 @@ async fn is_sensor_available() -> bool {
         Ok(p) => p,
         Err(_) => return false,
     };
-    proxy.has_ambient_light().await.is_ok()
+    proxy.has_ambient_light().await.unwrap_or(false)
 }
 
 /// Resolves a logind [`LogindSessionProxy`] for the current desktop session, used to detect
@@ -397,28 +456,18 @@ async fn session_locked(session: Option<&LogindSessionProxy<'_>>) -> bool {
 /// Sets the keyboard backlight brightness level (0–3) via the UPower D-Bus interface.
 ///
 /// Returns `true` on success; failures are treated as non-fatal by callers.
-async fn set_kbd_brightness(value: i32) -> bool {
-    run_command_blocking(
-        "busctl",
-        &[
-            "call",
-            "--system",
-            "org.freedesktop.UPower",
-            "/org/freedesktop/UPower/KbdBacklight",
-            "org.freedesktop.UPower.KbdBacklight",
-            "SetBrightness",
-            "i",
-            &value.to_string(),
-        ],
-    )
-    .await
-    .is_ok()
+async fn set_kbd_brightness(kbd_proxy: Option<&UPowerKbdBacklightProxy<'_>>, value: i32) -> bool {
+    match kbd_proxy {
+        Some(proxy) => proxy.set_brightness(value).await.is_ok(),
+        None => false,
+    }
 }
 
 /// Applies auto-brighten/dim rules for a given lux reading and returns the new brightness level.
 ///
 /// Only adjusts brightness if it would actually change, preventing redundant D-Bus calls.
 async fn light_sensor_logic(
+    kbd_proxy: Option<&UPowerKbdBacklightProxy<'_>>,
     level: f64,
     auto_brighten: bool,
     brighten_threshold: f64,
@@ -427,11 +476,11 @@ async fn light_sensor_logic(
     mut current_brightness: i32,
 ) -> i32 {
     if auto_brighten && level < brighten_threshold && current_brightness != 3 {
-        if set_kbd_brightness(3).await {
+        if set_kbd_brightness(kbd_proxy, 3).await {
             current_brightness = 3;
         }
     } else if auto_dim && level > dim_threshold && current_brightness != 0 {
-        if set_kbd_brightness(0).await {
+        if set_kbd_brightness(kbd_proxy, 0).await {
             current_brightness = 0;
         }
     }
@@ -455,12 +504,10 @@ fn start_sensor_loop(
     let out = sender.command_sender().clone();
 
     tokio::spawn(async move {
-        let conn = match zbus::Connection::system().await {
+        let conn = match system_bus_connection().await {
             Ok(c) => c,
             Err(e) => {
-                out.emit(AutoBacklightCommandOutput::Error(
-                    t!("error_dbus_connect", error = e.to_string()).to_string(),
-                ));
+                out.emit(AutoBacklightCommandOutput::Error(e));
                 return;
             }
         };
@@ -474,6 +521,8 @@ fn start_sensor_loop(
                 return;
             }
         };
+
+        let kbd_proxy = UPowerKbdBacklightProxy::new(&conn).await.ok();
 
         if let Err(e) = proxy.claim_light().await {
             out.emit(AutoBacklightCommandOutput::Error(
@@ -502,6 +551,7 @@ fn start_sensor_loop(
                 last_level = level;
                 if !session_locked(session.as_ref()).await {
                     current_brightness = light_sensor_logic(
+                        kbd_proxy.as_ref(),
                         level,
                         auto_brighten,
                         brighten_threshold,
@@ -523,8 +573,8 @@ fn start_sensor_loop(
 
         loop {
             tokio::select! {
-                _ = rx.changed() => {
-                    if !*rx.borrow() {
+                changed = rx.changed() => {
+                    if changed.is_err() || !*rx.borrow() {
                         break;
                     }
                 }
@@ -534,20 +584,27 @@ fn start_sensor_loop(
                         None => std::future::pending().await,
                     }
                 } => {
-                    if let Some(change) = changed_lock {
-                        // On unlock, re-evaluate the latest known ambient level. Reset the cached
-                        // brightness to `-1` so the rules apply even if the lock screen changed the
-                        // hardware brightness behind our back.
-                        if matches!(change.get().await, Ok(false)) && last_level >= 0.0 {
-                            current_brightness = light_sensor_logic(
-                                last_level,
-                                auto_brighten,
-                                brighten_threshold,
-                                auto_dim,
-                                dim_threshold,
-                                -1,
-                            )
-                            .await;
+                    match changed_lock {
+                        Some(change) => {
+                            // On unlock, re-evaluate the latest known ambient level. Reset the cached
+                            // brightness to `-1` so the rules apply even if the lock screen changed the
+                            // hardware brightness behind our back.
+                            if matches!(change.get().await, Ok(false)) && last_level >= 0.0 {
+                                current_brightness = light_sensor_logic(
+                                    kbd_proxy.as_ref(),
+                                    last_level,
+                                    auto_brighten,
+                                    brighten_threshold,
+                                    auto_dim,
+                                    dim_threshold,
+                                    -1,
+                                )
+                                .await;
+                            }
+                        }
+                        None => {
+                            // Stream closed (e.g. logind restarted); stop polling to avoid spinning.
+                            lock_stream = None;
                         }
                     }
                 }
@@ -561,6 +618,7 @@ fn start_sensor_loop(
                                 last_level = level;
                                 if !session_locked(session.as_ref()).await {
                                     current_brightness = light_sensor_logic(
+                                        kbd_proxy.as_ref(),
                                         level,
                                         auto_brighten,
                                         brighten_threshold,

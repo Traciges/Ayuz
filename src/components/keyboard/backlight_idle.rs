@@ -48,13 +48,13 @@ const TIMEOUT_SECONDS: [u32; 3] = [60, 120, 300];
 
 /// Wraps a shell command so it only runs while on battery power.
 ///
-/// When `battery_only` is `true`, `base` is guarded by a conditional that reads the first
-/// `online` sysfs file and skips execution when the device is plugged in to AC power. The
-/// guard tolerates a multi-statement `base` (statements separated by `;`).
+/// When `battery_only` is `true`, `base` is guarded by a conditional that checks whether
+/// *any* AC/USB-C power supply reports `online == 1` and skips execution when plugged in.
+/// The guard tolerates a multi-statement `base` (statements separated by `;`).
 fn battery_guard(base: &str, battery_only: bool) -> String {
     if battery_only {
         format!(
-            "if [ \"$(cat /sys/class/power_supply/*/online | head -n1)\" = \"0\" ]; \
+            "if ! grep -qx 1 /sys/class/power_supply/*/online 2>/dev/null; \
              then {base}; fi"
         )
     } else {
@@ -64,8 +64,8 @@ fn battery_guard(base: &str, battery_only: bool) -> String {
 
 /// Builds a `busctl` command string to set keyboard backlight brightness via UPower.
 ///
-/// When `battery_only` is `true`, the command is wrapped in a shell conditional that reads
-/// the first `online` sysfs file to skip execution when the device is plugged in to AC power.
+/// When `battery_only` is `true`, the command is wrapped in a shell conditional that skips
+/// execution when any AC power supply is online.
 fn busctl_brightness_cmd(value: i32, battery_only: bool) -> String {
     let base = format!(
         "busctl call --system org.freedesktop.UPower \
@@ -92,16 +92,18 @@ fn busctl_resume_cmd(
     let read_lux = "lvl=$(busctl --system get-property net.hadess.SensorProxy \
         /net/hadess/SensorProxy net.hadess.SensorProxy LightLevel 2>/dev/null | awk '{print $2}')";
 
-    // Default to full brightness
+    // Default to full brightness. Respect the hysteresis deadband when both auto_dim and
+    // auto_brighten are enabled: only force off above `dim_threshold`. When only auto_brighten
+    // is active, stay off at or above `brighten_threshold` so resuming in a lit room does not
+    // force the backlight on.
     let mut decide = String::from("v=3");
     if auto_dim {
         decide.push_str(&format!(
-            "; if [ -n \"$lvl\" ] && awk \"BEGIN{{exit !($lvl > {dim_threshold})}}\"; then v=0; fi"
+            "; if [ -n \"$lvl\" ] && awk -v lvl=\"$lvl\" 'BEGIN{{exit !(lvl + 0 > {dim_threshold})}}'; then v=0; fi"
         ));
-    }
-    if auto_brighten {
+    } else if auto_brighten {
         decide.push_str(&format!(
-            "; if [ -n \"$lvl\" ] && awk \"BEGIN{{exit !($lvl >= {brighten_threshold})}}\"; then v=0; fi"
+            "; if [ -n \"$lvl\" ] && awk -v lvl=\"$lvl\" 'BEGIN{{exit !(lvl + 0 >= {brighten_threshold})}}'; then v=0; fi"
         ));
     }
 
@@ -114,12 +116,22 @@ fn busctl_resume_cmd(
 
 pub struct BacklightIdleModel {
     timeout_mode: TimeoutMode,
+    ac_index: u32,
+    battery_index: u32,
     check_never: gtk::CheckButton,
     check_battery_and_ac: gtk::CheckButton,
     check_battery_only: gtk::CheckButton,
     dropdown_battery_and_ac: gtk::DropDown,
     dropdown_battery_only: gtk::DropDown,
     swayidle_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for BacklightIdleModel {
+    fn drop(&mut self) {
+        if let Some(task) = self.swayidle_task.take() {
+            task.abort();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -244,6 +256,8 @@ impl Component for BacklightIdleModel {
 
         let mut model = BacklightIdleModel {
             timeout_mode: mode,
+            ac_index: p.kbd_timeout_battery_ac_index,
+            battery_index: p.kbd_timeout_battery_only_index,
             check_never,
             check_battery_and_ac,
             check_battery_only,
@@ -260,17 +274,28 @@ impl Component for BacklightIdleModel {
     fn update(&mut self, msg: BacklightIdleMsg, sender: ComponentSender<Self>, _root: &Self::Root) {
         match msg {
             BacklightIdleMsg::ChangeMode(mode) => {
+                if mode == self.timeout_mode {
+                    return;
+                }
                 self.timeout_mode = mode;
                 AppConfig::update(|c| c.active_profile_mut().kbd_timeout_mode = mode as u32);
                 self.apply_timeout(mode, &sender);
             }
             BacklightIdleMsg::BatteryAndAcTimeChanged(index) => {
+                if index == self.ac_index {
+                    return;
+                }
+                self.ac_index = index;
                 AppConfig::update(|c| c.active_profile_mut().kbd_timeout_battery_ac_index = index);
                 if self.timeout_mode == TimeoutMode::BatteryAndAc {
                     self.apply_timeout(TimeoutMode::BatteryAndAc, &sender);
                 }
             }
             BacklightIdleMsg::BatteryOnlyTimeChanged(index) => {
+                if index == self.battery_index {
+                    return;
+                }
+                self.battery_index = index;
                 AppConfig::update(|c| {
                     c.active_profile_mut().kbd_timeout_battery_only_index = index
                 });
@@ -285,6 +310,8 @@ impl Component for BacklightIdleModel {
             } => {
                 let timeout_mode = TimeoutMode::from(mode);
                 self.timeout_mode = timeout_mode;
+                self.ac_index = ac_index;
+                self.battery_index = battery_index;
                 self.check_never
                     .set_active(timeout_mode == TimeoutMode::Never);
                 self.check_battery_and_ac

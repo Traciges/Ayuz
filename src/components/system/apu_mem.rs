@@ -64,8 +64,12 @@ pub enum ApuMemCommandOutput {
     Init(Vec<i32>, i32),
     /// Confirmation that `SetCurrentValue` succeeded; carries the applied value.
     ValueSet(i32),
-    /// An error message to forward as a toast notification.
-    Error(String),
+    /// Setting APU memory failed; carries the previous value for rollback.
+    SetError {
+        previous: i32,
+        persist_rollback: bool,
+        error: String,
+    },
 }
 
 #[relm4::component(pub)]
@@ -167,19 +171,25 @@ impl Component for ApuMemModel {
     fn update(&mut self, msg: ApuMemMsg, sender: ComponentSender<Self>, _root: &Self::Root) {
         match msg {
             ApuMemMsg::LoadProfile(value) => {
-                if !self.available {
+                if !self.available || value == self.current_value {
                     return;
                 }
+                let Some(idx) = self.display_options.iter().position(|&v| v == value) else {
+                    return;
+                };
+                let previous = self.current_value;
                 self.current_value = value;
-                if let Some(idx) = self.display_options.iter().position(|&v| v == value) {
-                    self.combo_row.set_selected(idx as u32);
-                }
+                self.combo_row.set_selected(idx as u32);
                 sender.command(move |out, shutdown| {
                     shutdown
                         .register(async move {
                             match dbus::set_apu_mem(value).await {
                                 Ok(v) => out.emit(ApuMemCommandOutput::ValueSet(v)),
-                                Err(e) => out.emit(ApuMemCommandOutput::Error(e)),
+                                Err(error) => out.emit(ApuMemCommandOutput::SetError {
+                                    previous,
+                                    persist_rollback: false,
+                                    error,
+                                }),
                             }
                         })
                         .drop_on_shutdown()
@@ -192,6 +202,7 @@ impl Component for ApuMemModel {
                 if value == self.current_value {
                     return;
                 }
+                let previous = self.current_value;
                 self.current_value = value;
                 AppConfig::update(|c| c.active_profile_mut().apu_mem = value);
 
@@ -200,7 +211,11 @@ impl Component for ApuMemModel {
                         .register(async move {
                             match dbus::set_apu_mem(value).await {
                                 Ok(v) => out.emit(ApuMemCommandOutput::ValueSet(v)),
-                                Err(e) => out.emit(ApuMemCommandOutput::Error(e)),
+                                Err(error) => out.emit(ApuMemCommandOutput::SetError {
+                                    previous,
+                                    persist_rollback: true,
+                                    error,
+                                }),
                             }
                         })
                         .drop_on_shutdown()
@@ -239,8 +254,19 @@ impl Component for ApuMemModel {
             ApuMemCommandOutput::ValueSet(v) => {
                 tracing::info!("{}", t!("apu_mem_set", value = label_for_value(v)));
             }
-            ApuMemCommandOutput::Error(e) => {
-                let _ = sender.output(e);
+            ApuMemCommandOutput::SetError {
+                previous,
+                persist_rollback,
+                error,
+            } => {
+                self.current_value = previous;
+                if let Some(idx) = self.display_options.iter().position(|&v| v == previous) {
+                    self.combo_row.set_selected(idx as u32);
+                }
+                if persist_rollback {
+                    AppConfig::update(|c| c.active_profile_mut().apu_mem = previous);
+                }
+                let _ = sender.output(error);
             }
         }
     }

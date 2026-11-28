@@ -371,6 +371,7 @@ pub struct AnimatrixModel {
     play_btn_label: String,
     playing_title: String,
     playback_cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    playback_gen: u64,
     // Widget handles kept on the model so `LoadProfile` can update the
     // selected entries without going through the declarative view.
     brightness_combo: adw::ComboRow,
@@ -379,6 +380,14 @@ pub struct AnimatrixModel {
     sleep_combo: adw::ComboRow,
     shutdown_combo: adw::ComboRow,
     gif_combo: adw::ComboRow,
+}
+
+impl Drop for AnimatrixModel {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.playback_cancel.take() {
+            let _ = cancel.send(());
+        }
+    }
 }
 
 impl AnimatrixModel {
@@ -464,7 +473,7 @@ pub enum AnimatrixCommandOutput {
         off_lid_closed: bool,
     },
     Applied,
-    PlaybackStopped,
+    PlaybackStopped(u64),
     Error(String),
 }
 
@@ -710,6 +719,7 @@ impl Component for AnimatrixModel {
             play_btn_label: t!("animatrix_play_button").to_string(),
             playing_title: String::new(),
             playback_cancel: None,
+            playback_gen: 0,
             brightness_combo,
             boot_combo,
             awake_combo,
@@ -739,18 +749,43 @@ impl Component for AnimatrixModel {
                                 dbus_animatrix::get_animatrix_off_when_suspended(),
                                 dbus_animatrix::get_animatrix_off_when_lid_closed(),
                             );
-                        if let (Ok(ed), Ok(br), Ok(bl), Ok(an), Ok(op), Ok(os), Ok(ol)) =
-                            (enable, brightness, builtins, animations, off_plug, off_susp, off_lid)
-                        {
+                        let mut any_ok = false;
+                        let mut first_err: Option<String> = None;
+                        let mut track = |res: Result<(), &String>| {
+                            if let Err(e) = res {
+                                tracing::warn!("AniMatrix init property read failed: {e}");
+                                if first_err.is_none() {
+                                    first_err = Some(e.clone());
+                                }
+                            } else {
+                                any_ok = true;
+                            }
+                        };
+                        track(enable.as_ref().map(|_| ()));
+                        track(brightness.as_ref().map(|_| ()));
+                        track(builtins.as_ref().map(|_| ()));
+                        track(animations.as_ref().map(|_| ()));
+                        track(off_plug.as_ref().map(|_| ()));
+                        track(off_susp.as_ref().map(|_| ()));
+                        track(off_lid.as_ref().map(|_| ()));
+
+                        if any_ok {
                             out.emit(AnimatrixCommandOutput::InitData {
-                                enable_display: ed,
-                                brightness: br.min(3),
-                                builtins_enabled: bl,
-                                animations: an,
-                                off_unplugged: op,
-                                off_suspended: os,
-                                off_lid_closed: ol,
+                                enable_display: enable.unwrap_or(true),
+                                brightness: brightness.unwrap_or(2).min(3),
+                                builtins_enabled: builtins.unwrap_or(true),
+                                animations: animations.unwrap_or(BuiltinAnimations {
+                                    boot: "GlitchConstruction".to_string(),
+                                    awake: "BinaryBannerScroll".to_string(),
+                                    sleep: "BannerSwipe".to_string(),
+                                    shutdown: "GlitchOut".to_string(),
+                                }),
+                                off_unplugged: off_plug.unwrap_or(false),
+                                off_suspended: off_susp.unwrap_or(false),
+                                off_lid_closed: off_lid.unwrap_or(false),
                             });
+                        } else if let Some(err) = first_err {
+                            out.emit(AnimatrixCommandOutput::Error(err));
                         }
                     })
                     .drop_on_shutdown()
@@ -894,6 +929,7 @@ impl Component for AnimatrixModel {
 
             AnimatrixMsg::TogglePlayback => {
                 if self.is_playing {
+                    self.playback_gen = self.playback_gen.wrapping_add(1);
                     if let Some(cancel) = self.playback_cancel.take() {
                         let _ = cancel.send(());
                     }
@@ -905,7 +941,9 @@ impl Component for AnimatrixModel {
                     };
                     let gif_path = crate::sys_paths::anime_assets_dir().join(entry.path);
                     let hw_str = self.hardware_type.as_dbus_str().to_string();
-                    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+                    let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+                    self.playback_gen = self.playback_gen.wrapping_add(1);
+                    let generation = self.playback_gen;
                     self.playback_cancel = Some(cancel_tx);
                     self.is_playing = true;
                     self.update_playback_labels();
@@ -925,42 +963,59 @@ impl Component for AnimatrixModel {
 
                                 let frames = match frames {
                                     Ok(Ok(f)) => f,
-                                    _ => {
-                                        out.emit(AnimatrixCommandOutput::PlaybackStopped);
+                                    Ok(Err(e)) => {
+                                        tracing::warn!("AniMatrix GIF decode failed: {e}");
+                                        out.emit(AnimatrixCommandOutput::Error(e.to_string()));
+                                        out.emit(AnimatrixCommandOutput::PlaybackStopped(generation));
+                                        return;
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!("AniMatrix GIF decode task failed: {e}");
+                                        out.emit(AnimatrixCommandOutput::PlaybackStopped(generation));
                                         return;
                                     }
                                 };
 
-                                if dbus_animatrix::animatrix_run_main_loop(false)
-                                    .await
-                                    .is_err()
-                                {
-                                    out.emit(AnimatrixCommandOutput::PlaybackStopped);
+                                if frames.frames().is_empty() {
+                                    tracing::warn!("AniMatrix GIF has no frames; aborting playback");
+                                    out.emit(AnimatrixCommandOutput::PlaybackStopped(generation));
                                     return;
                                 }
 
-                                let mut cancel_rx = cancel_rx;
+                                if let Err(e) = dbus_animatrix::animatrix_run_main_loop(false).await
+                                {
+                                    out.emit(AnimatrixCommandOutput::Error(e));
+                                    out.emit(AnimatrixCommandOutput::PlaybackStopped(generation));
+                                    return;
+                                }
+
                                 'outer: loop {
                                     for frame in frames.frames() {
-                                        if cancel_rx.try_recv().is_ok() {
+                                        if !matches!(
+                                            cancel_rx.try_recv(),
+                                            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                                        ) {
                                             break 'outer;
                                         }
                                         let dbus_frame = DbusAnimeFrame {
                                             data: frame.frame().get().to_vec(),
                                             anime_type: hw_str.clone(),
                                         };
-                                        if dbus_animatrix::animatrix_write_frame(dbus_frame)
-                                            .await
-                                            .is_err()
+                                        if let Err(e) =
+                                            dbus_animatrix::animatrix_write_frame(dbus_frame).await
                                         {
+                                            out.emit(AnimatrixCommandOutput::Error(e));
                                             break 'outer;
                                         }
-                                        tokio::time::sleep(frame.delay()).await;
+                                        tokio::select! {
+                                            _ = &mut cancel_rx => break 'outer,
+                                            _ = tokio::time::sleep(frame.delay()) => {}
+                                        }
                                     }
                                 }
 
                                 let _ = dbus_animatrix::animatrix_run_main_loop(true).await;
-                                out.emit(AnimatrixCommandOutput::PlaybackStopped);
+                                out.emit(AnimatrixCommandOutput::PlaybackStopped(generation));
                             })
                             .drop_on_shutdown()
                     });
@@ -984,10 +1039,12 @@ impl Component for AnimatrixModel {
                 {
                     return;
                 }
+                self.playback_gen = self.playback_gen.wrapping_add(1);
                 if let Some(cancel) = self.playback_cancel.take() {
                     let _ = cancel.send(());
                 }
                 self.is_playing = false;
+                self.update_playback_labels();
 
                 // Update cached state before touching widgets so the
                 // `connect_selected_notify` callbacks see the new values and
@@ -1004,20 +1061,24 @@ impl Component for AnimatrixModel {
                 self.current_off_lid_closed = off_lid_closed;
 
                 self.brightness_combo.set_selected(self.current_brightness);
-                self.boot_combo
-                    .set_selected(anim_index(&BOOT_ANIMS, &boot_anim));
-                self.awake_combo
-                    .set_selected(anim_index(&AWAKE_ANIMS, &awake_anim));
-                self.sleep_combo
-                    .set_selected(anim_index(&SLEEP_ANIMS, &sleep_anim));
-                self.shutdown_combo
-                    .set_selected(anim_index(&SHUTDOWN_ANIMS, &shutdown_anim));
+                if let Some(idx) = BOOT_ANIMS.iter().position(|(v, _)| *v == boot_anim) {
+                    self.boot_combo.set_selected(idx as u32);
+                }
+                if let Some(idx) = AWAKE_ANIMS.iter().position(|(v, _)| *v == awake_anim) {
+                    self.awake_combo.set_selected(idx as u32);
+                }
+                if let Some(idx) = SLEEP_ANIMS.iter().position(|(v, _)| *v == sleep_anim) {
+                    self.sleep_combo.set_selected(idx as u32);
+                }
+                if let Some(idx) = SHUTDOWN_ANIMS.iter().position(|(v, _)| *v == shutdown_anim) {
+                    self.shutdown_combo.set_selected(idx as u32);
+                }
 
                 let anims = self.build_animations();
                 sender.command(move |out, shutdown| {
                     shutdown
                         .register(async move {
-                            let _ = tokio::join!(
+                            let (r1, r2, r3, r4, r5, r6, r7) = tokio::join!(
                                 dbus_animatrix::set_animatrix_enable_display(enable_display),
                                 dbus_animatrix::set_animatrix_brightness(brightness.min(3)),
                                 dbus_animatrix::set_animatrix_builtins_enabled(builtins_enabled),
@@ -1026,7 +1087,18 @@ impl Component for AnimatrixModel {
                                 dbus_animatrix::set_animatrix_off_when_suspended(off_suspended),
                                 dbus_animatrix::set_animatrix_off_when_lid_closed(off_lid_closed),
                             );
-                            out.emit(AnimatrixCommandOutput::Applied);
+                            let err = r1
+                                .map(|_| ())
+                                .and(r2.map(|_| ()))
+                                .and(r3.map(|_| ()))
+                                .and(r4)
+                                .and(r5.map(|_| ()))
+                                .and(r6.map(|_| ()))
+                                .and(r7.map(|_| ()));
+                            match err {
+                                Ok(()) => out.emit(AnimatrixCommandOutput::Applied),
+                                Err(e) => out.emit(AnimatrixCommandOutput::Error(e)),
+                            }
                         })
                         .drop_on_shutdown()
                 });
@@ -1068,20 +1140,29 @@ impl Component for AnimatrixModel {
                 self.current_off_lid_closed = off_lid_closed;
 
                 self.brightness_combo.set_selected(brightness);
-                self.boot_combo
-                    .set_selected(anim_index(&BOOT_ANIMS, &animations.boot));
-                self.awake_combo
-                    .set_selected(anim_index(&AWAKE_ANIMS, &animations.awake));
-                self.sleep_combo
-                    .set_selected(anim_index(&SLEEP_ANIMS, &animations.sleep));
-                self.shutdown_combo
-                    .set_selected(anim_index(&SHUTDOWN_ANIMS, &animations.shutdown));
+                if let Some(idx) = BOOT_ANIMS.iter().position(|(v, _)| *v == animations.boot) {
+                    self.boot_combo.set_selected(idx as u32);
+                }
+                if let Some(idx) = AWAKE_ANIMS.iter().position(|(v, _)| *v == animations.awake) {
+                    self.awake_combo.set_selected(idx as u32);
+                }
+                if let Some(idx) = SLEEP_ANIMS.iter().position(|(v, _)| *v == animations.sleep) {
+                    self.sleep_combo.set_selected(idx as u32);
+                }
+                if let Some(idx) = SHUTDOWN_ANIMS
+                    .iter()
+                    .position(|(v, _)| *v == animations.shutdown)
+                {
+                    self.shutdown_combo.set_selected(idx as u32);
+                }
             }
 
-            AnimatrixCommandOutput::PlaybackStopped => {
-                self.is_playing = false;
-                self.playback_cancel = None;
-                self.update_playback_labels();
+            AnimatrixCommandOutput::PlaybackStopped(generation) => {
+                if generation == self.playback_gen {
+                    self.is_playing = false;
+                    self.playback_cancel = None;
+                    self.update_playback_labels();
+                }
             }
 
             AnimatrixCommandOutput::Applied => {}

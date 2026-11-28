@@ -173,11 +173,15 @@ fn is_executable(path: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
-fn desktop_is(name: &str) -> bool {
-    let name_upper = name.to_uppercase();
-    std::env::var("XDG_CURRENT_DESKTOP")
-        .map(|v| v.to_uppercase().contains(&name_upper))
-        .unwrap_or(false)
+static DESKTOP_UPPER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn desktop_is(name_upper: &str) -> bool {
+    let desktop = DESKTOP_UPPER.get_or_init(|| {
+        std::env::var("XDG_CURRENT_DESKTOP")
+            .map(|v| v.to_uppercase())
+            .unwrap_or_default()
+    });
+    desktop.contains(name_upper)
 }
 
 /// Returns `true` if the current desktop session is KDE Plasma.

@@ -288,7 +288,9 @@ impl SimpleComponent for AppModel {
             }
             AppMsg::LegacyMigrationAccepted => {
                 match crate::services::migration::perform_migration() {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        crate::services::config::AppConfig::invalidate_cache();
+                    }
                     Err(e) => {
                         let toast = adw::Toast::new(&e);
                         toast.set_timeout(5);
@@ -406,13 +408,22 @@ impl SimpleComponent for AppModel {
             loop {
                 match listener.accept().await {
                     Ok((mut stream, _)) => {
-                        let mut buf = [0u8; 1];
-                        if stream.read_exact(&mut buf).await.is_ok() {
-                            numberpad_sender.emit(NumberpadMsg::ToggleActive);
-                        }
+                        let np_sender = numberpad_sender.clone();
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 1];
+                            let read = tokio::time::timeout(
+                                std::time::Duration::from_secs(1),
+                                stream.read_exact(&mut buf),
+                            )
+                            .await;
+                            if matches!(read, Ok(Ok(_))) {
+                                np_sender.emit(NumberpadMsg::ToggleActive);
+                            }
+                        });
                     }
                     Err(e) => {
                         tracing::warn!("NumberPad IPC: accept failed: {}", e);
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                     }
                 }
             }

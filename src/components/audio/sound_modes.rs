@@ -68,6 +68,7 @@ pub enum AudioCommandOutput {
     PresetsInstalled,
     ProfileSet(u32),
     CustomPresetLoaded(String),
+    CustomPresetError(String),
     Error(String),
 }
 
@@ -118,7 +119,7 @@ impl Component for SoundModesModel {
         ]);
         let dropdown = gtk::DropDown::new(Some(options), gtk::Expression::NONE);
         dropdown.set_valign(gtk::Align::Center);
-        let saved_audio = config.active_profile().audio_profile;
+        let saved_audio = config.active_profile().audio_profile.min(CUSTOM_IDX);
         dropdown.set_selected(saved_audio);
 
         {
@@ -143,18 +144,13 @@ impl Component for SoundModesModel {
                     let installed =
                         crate::services::commands::which_exists("easyeffects").await;
                     out.emit(AudioCommandOutput::EeChecked(installed));
-                })
-                .drop_on_shutdown()
-        });
-
-        sender.command(move |out, shutdown| {
-            shutdown
-                .register(async move {
-                    match install_presets().await {
-                        Ok(()) => out.emit(AudioCommandOutput::PresetsInstalled),
-                        Err(e) => out.emit(AudioCommandOutput::Error(
-                            t!("audio_preset_install_error", error = e).to_string(),
-                        )),
+                    if installed {
+                        match install_presets().await {
+                            Ok(()) => out.emit(AudioCommandOutput::PresetsInstalled),
+                            Err(e) => out.emit(AudioCommandOutput::Error(
+                                t!("audio_preset_install_error", error = e).to_string(),
+                            )),
+                        }
                     }
                 })
                 .drop_on_shutdown()
@@ -163,18 +159,20 @@ impl Component for SoundModesModel {
         ComponentParts { model, widgets }
     }
 
-    fn update(&mut self, msg: SoundModesMsg, sender: ComponentSender<Self>, _root: &Self::Root) {
+    fn update(&mut self, msg: SoundModesMsg, sender: ComponentSender<Self>, root: &Self::Root) {
         match msg {
             SoundModesMsg::ChangeProfile(idx) => {
-                if idx == self.current_profile {
+                if idx == self.current_profile || idx > CUSTOM_IDX {
                     return;
                 }
 
                 if idx == CUSTOM_IDX {
                     let previous = self.current_profile;
+                    self.previous_profile = previous;
                     self.current_profile = CUSTOM_IDX;
 
                     let sender_clone = sender.clone();
+                    let parent = root.root().and_then(|r| r.downcast::<gtk::Window>().ok());
                     let dialog = gtk::FileDialog::builder()
                         .title(t!("audio_profile_custom").as_ref())
                         .accept_label("Open")
@@ -187,7 +185,7 @@ impl Component for SoundModesModel {
                     dialog.set_filters(Some(&store));
 
                     glib::spawn_future_local(async move {
-                        match dialog.open_future(None::<&gtk::Window>).await {
+                        match dialog.open_future(parent.as_ref()).await {
                             Ok(file) => {
                                 if let Some(path) = file.path() {
                                     sender_clone.input(SoundModesMsg::CustomPresetPathSelected(path));
@@ -235,7 +233,7 @@ impl Component for SoundModesModel {
                         .register(async move {
                             match load_custom_preset(path).await {
                                 Ok(n) => out.emit(AudioCommandOutput::CustomPresetLoaded(n)),
-                                Err(e) => out.emit(AudioCommandOutput::Error(e)),
+                                Err(e) => out.emit(AudioCommandOutput::CustomPresetError(e)),
                             }
                         })
                         .drop_on_shutdown()
@@ -248,11 +246,18 @@ impl Component for SoundModesModel {
                 AppConfig::update(|c| c.active_profile_mut().audio_profile = previous);
             }
             SoundModesMsg::LoadProfile(idx) => {
-                if !self.ee_installed {
+                let idx = idx.min(CUSTOM_IDX);
+                if !self.ee_installed || idx == self.current_profile {
+                    self.current_profile = idx;
+                    self.dropdown.set_selected(idx);
                     return;
                 }
+                self.previous_profile = self.current_profile;
                 self.current_profile = idx;
                 self.dropdown.set_selected(idx);
+                if idx == CUSTOM_IDX {
+                    return;
+                }
                 sender.command(move |out, shutdown| {
                     shutdown
                         .register(async move {
@@ -285,6 +290,13 @@ impl Component for SoundModesModel {
             AudioCommandOutput::CustomPresetLoaded(name) => {
                 tracing::info!("{}", t!("audio_profile_set", profile = name));
             }
+            AudioCommandOutput::CustomPresetError(e) => {
+                let prev = self.previous_profile;
+                self.current_profile = prev;
+                self.dropdown.set_selected(prev);
+                AppConfig::update(|c| c.active_profile_mut().audio_profile = prev);
+                let _ = sender.output(e);
+            }
             AudioCommandOutput::Error(e) => {
                 let _ = sender.output(e);
             }
@@ -292,7 +304,10 @@ impl Component for SoundModesModel {
     }
 }
 
+static EASYEFFECTS_START_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn ensure_easyeffects_running() {
+    let _guard = EASYEFFECTS_START_LOCK.lock().await;
     let daemon_running = tokio::task::spawn_blocking(|| {
         std::process::Command::new("pgrep")
             .args(["-x", "easyeffects"])
@@ -303,10 +318,12 @@ async fn ensure_easyeffects_running() {
     .await
     .unwrap_or(false);
 
-    if !daemon_running {
-        let _ = tokio::process::Command::new("easyeffects")
+    if !daemon_running
+        && tokio::process::Command::new("easyeffects")
             .arg("--gapplication-service")
-            .spawn();
+            .spawn()
+            .is_ok()
+    {
         tokio::time::sleep(tokio::time::Duration::from_millis(
             EASYEFFECTS_STARTUP_DELAY_MS,
         ))
@@ -336,9 +353,12 @@ async fn set_easyeffects_profile(idx: u32, custom_name: Option<String>) -> Resul
             run_command_blocking("easyeffects", &["-l", &name]).await?;
         }
     } else {
-        run_command_blocking("easyeffects", &["-b", "2"]).await?;
         let preset_idx = if idx < NONE_IDX { idx } else { idx - 1 } as usize;
-        run_command_blocking("easyeffects", &["-l", PRESET_NAMES[preset_idx]]).await?;
+        let Some(&preset_name) = PRESET_NAMES.get(preset_idx) else {
+            return Err(format!("Unknown audio profile index: {idx}"));
+        };
+        run_command_blocking("easyeffects", &["-b", "2"]).await?;
+        run_command_blocking("easyeffects", &["-l", preset_name]).await?;
     }
 
     Ok(())
@@ -347,10 +367,25 @@ async fn set_easyeffects_profile(idx: u32, custom_name: Option<String>) -> Resul
 async fn load_custom_preset(path: PathBuf) -> Result<String, String> {
     let name = extract_file_stem(&path)?;
 
-    let dest = easyeffects_output_dir()?.join(format!("{name}.json"));
-    tokio::fs::copy(&path, &dest)
+    let dir = easyeffects_output_dir()?;
+    tokio::fs::create_dir_all(&dir)
         .await
         .map_err(|e| e.to_string())?;
+    let dest = dir.join(format!("{name}.json"));
+
+    let same_file = match (
+        tokio::fs::canonicalize(&path).await,
+        tokio::fs::canonicalize(&dest).await,
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => path == dest,
+    };
+
+    if !same_file {
+        tokio::fs::copy(&path, &dest)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
 
     ensure_easyeffects_running().await;
 
@@ -367,7 +402,7 @@ async fn install_presets() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     for (name, content) in PRESETS {
         let path = dir.join(format!("{}.json", name));
-        if !path.exists() {
+        if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
             tokio::fs::write(&path, content)
                 .await
                 .map_err(|e| e.to_string())?;
