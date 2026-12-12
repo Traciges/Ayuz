@@ -22,6 +22,7 @@ pub mod edge_gestures;
 pub(crate) mod evdev_runner;
 pub mod fan_hotkey;
 pub mod kde_brightness;
+pub mod lamparray;
 pub mod migration;
 pub mod numberpad;
 pub mod numberpad_layouts;

@@ -22,7 +22,9 @@ use relm4::prelude::*;
 use rust_i18n::t;
 
 use crate::components::aura::aura_device::{AuraDeviceModel, AuraDeviceMsg};
+use crate::components::aura::lamp_array::LampArrayModel;
 use crate::services::dbus::{self, AuraDeviceInfo, AuraDeviceKind};
+use crate::services::lamparray;
 
 /// Top-level Aura page. Discovers every Aura device exposed by `asusd` and
 /// renders one [`AuraDeviceModel`] per device. Falls back to a status label
@@ -33,6 +35,8 @@ pub struct AuraPageModel {
     daemon_label: gtk::Label,
     no_devices_label: gtk::Label,
     devices: Vec<(AuraDeviceKind, Controller<AuraDeviceModel>)>,
+    /// Owns the LampArray page. Dropping it tears the colour control back down.
+    lamp: Option<Controller<LampArrayModel>>,
     discovered: bool,
     pending_profile: Option<AuraDeviceMsg>,
 }
@@ -60,6 +64,7 @@ pub enum AuraPageCmd {
     Discovered {
         daemon_running: bool,
         devices: Vec<AuraDeviceInfo>,
+        lamp: bool,
     },
     DiscoveryError(String),
 }
@@ -118,6 +123,7 @@ impl Component for AuraPageModel {
             daemon_label,
             no_devices_label,
             devices: Vec::new(),
+            lamp: None,
             discovered: false,
             pending_profile: None,
         };
@@ -125,11 +131,13 @@ impl Component for AuraPageModel {
         sender.command(move |out, shutdown| {
             shutdown
                 .register(async move {
+                    let lamp = lamparray::present();
                     let daemon_running = dbus::is_asusd_running().await;
                     if !daemon_running {
                         out.emit(AuraPageCmd::Discovered {
                             daemon_running: false,
                             devices: Vec::new(),
+                            lamp,
                         });
                         return;
                     }
@@ -137,8 +145,14 @@ impl Component for AuraPageModel {
                         Ok(devices) => out.emit(AuraPageCmd::Discovered {
                             daemon_running: true,
                             devices,
+                            lamp,
                         }),
-                        Err(e) => out.emit(AuraPageCmd::DiscoveryError(e)),
+                        Err(e) if !lamp => out.emit(AuraPageCmd::DiscoveryError(e)),
+                        Err(_) => out.emit(AuraPageCmd::Discovered {
+                            daemon_running: true,
+                            devices: Vec::new(),
+                            lamp,
+                        }),
                     }
                 })
                 .drop_on_shutdown()
@@ -199,13 +213,27 @@ impl Component for AuraPageModel {
             AuraPageCmd::Discovered {
                 daemon_running,
                 devices,
+                lamp,
             } => {
                 self.discovered = true;
-                self.daemon_label.set_visible(!daemon_running);
+                let show_lamp = lamp && devices.is_empty();
+                self.daemon_label
+                    .set_visible(!daemon_running && !show_lamp);
                 self.no_devices_label
-                    .set_visible(daemon_running && devices.is_empty());
-                self.status_group
-                    .set_visible(!daemon_running || devices.is_empty());
+                    .set_visible(daemon_running && devices.is_empty() && !show_lamp);
+                self.status_group.set_visible(
+                    (!daemon_running && !show_lamp)
+                        || (daemon_running && devices.is_empty() && !show_lamp),
+                );
+
+                if show_lamp && self.lamp.is_none() {
+                    let ctrl = LampArrayModel::builder().launch(()).forward(
+                        sender.input_sender(),
+                        AuraPageMsg::DeviceError,
+                    );
+                    self.container.append(ctrl.widget());
+                    self.lamp = Some(ctrl);
+                }
 
                 for info in devices {
                     let label = format_device_subtitle(&info);

@@ -16,5 +16,6 @@
 
 pub mod aura_device;
 pub mod aura_page;
+mod lamp_array;
 
 pub use aura_page::{AuraPageModel, AuraPageMsg};

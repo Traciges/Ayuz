@@ -1,0 +1,6 @@
+# Vivobook keyboards whose colour is HID LampArray on the ITE5570
+# (I2C HID 0b05:19b6 and 0b05:5570), not USB Aura.
+# Tagging uaccess lets the active session open the hidraw node.
+
+SUBSYSTEM=="hidraw", ATTRS{HID_ID}=="0018:00000B05:000019B6", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{HID_ID}=="0018:00000B05:00005570", TAG+="uaccess"
