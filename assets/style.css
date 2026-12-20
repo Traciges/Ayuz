@@ -14,7 +14,7 @@ window.fan-osd-window {
     background: alpha(@card_bg_color, 0.92);
     border-radius: 18px;
     box-shadow: 0 6px 20px alpha(black, 0.4);
-    padding: 20px 32px;
+    padding: 16px 24px;
     margin: 16px 24px 32px 24px;
 }
 
