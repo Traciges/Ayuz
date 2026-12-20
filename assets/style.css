@@ -2,11 +2,20 @@
     min-height: 2px;
 }
 
+/* The layer-shell surface is always rectangular, so the toplevel stays fully
+   transparent and the rounded pill (plus its shadow) is drawn on an inner box.
+   The box margin leaves room inside the surface for the shadow to fade out. */
+window.fan-osd-window {
+    background: transparent;
+    box-shadow: none;
+}
+
 .fan-osd {
     background: alpha(@card_bg_color, 0.92);
     border-radius: 18px;
-    box-shadow: 0 8px 32px alpha(black, 0.45);
-    padding: 4px 8px;
+    box-shadow: 0 6px 20px alpha(black, 0.4);
+    padding: 20px 32px;
+    margin: 16px 24px 32px 24px;
 }
 
 .fan-osd-label {
