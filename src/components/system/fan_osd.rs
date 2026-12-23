@@ -50,22 +50,21 @@ fn build() -> OsdState {
     window.set_resizable(false);
     window.set_focusable(false);
     window.set_can_target(false);
-    window.add_css_class("fan-osd");
+    window.add_css_class("fan-osd-window");
 
     if gtk4_layer_shell::is_supported() {
         window.init_layer_shell();
         window.set_layer(Layer::Overlay);
         window.set_namespace(Some("ayuz-osd"));
         window.set_anchor(Edge::Bottom, true);
-        window.set_margin(Edge::Bottom, 80);
+        // The pill sits 32px above the bottom of the transparent surface (see
+        // `.fan-osd` margin in style.css), so it still ends up 80px from the edge.
+        window.set_margin(Edge::Bottom, 48);
         window.set_keyboard_mode(gtk4_layer_shell::KeyboardMode::None);
     }
 
     let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    hbox.set_margin_top(16);
-    hbox.set_margin_bottom(16);
-    hbox.set_margin_start(24);
-    hbox.set_margin_end(24);
+    hbox.add_css_class("fan-osd");
 
     let icon = gtk::Image::from_icon_name("emblem-system-symbolic");
     icon.set_pixel_size(28);
